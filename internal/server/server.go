@@ -2,9 +2,12 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/wuzixian/go-mcp-starter/internal/tools"
@@ -88,6 +91,7 @@ func New(cfg Config) *Server {
 			Logger:       cfg.Logger,
 		},
 	)
+	mcpServer.AddReceivingMiddleware(panicRecoveryMiddleware(cfg.Logger))
 
 	s := &Server{
 		cfg: cfg,
@@ -95,6 +99,37 @@ func New(cfg Config) *Server {
 	}
 	s.registerTools()
 	return s
+}
+
+// panicRecoveryMiddleware catches panics from any MCP request or tool handler,
+// logs the method, panic value, and stack trace to stderr via slog, and returns
+// a generic JSON-RPC internal error without leaking internal details to clients.
+// Registering it on the MCP server protects both Stdio and Streamable HTTP modes.
+func panicRecoveryMiddleware(logger *slog.Logger) mcp.Middleware {
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+
+	return func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (res mcp.Result, err error) {
+			defer func() {
+				if rec := recover(); rec != nil {
+					logger.ErrorContext(ctx, "panic recovered in MCP handler",
+						slog.String("method", method),
+						slog.String("panic", fmt.Sprint(rec)),
+						slog.String("stack", string(debug.Stack())),
+					)
+					res = nil
+					err = &jsonrpc.Error{
+						Code:    jsonrpc.CodeInternalError,
+						Message: "internal server error",
+					}
+				}
+			}()
+
+			return next(ctx, method, req)
+		}
+	}
 }
 
 // MCPServer returns the underlying SDK server so transports (Stdio, Streamable HTTP, SSE)

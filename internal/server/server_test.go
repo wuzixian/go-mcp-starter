@@ -1,10 +1,12 @@
 package server_test
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -12,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/wuzixian/go-mcp-starter/internal/server"
@@ -20,8 +23,12 @@ import (
 
 func setupTestSession(t *testing.T, cfg server.Config) (*mcp.ClientSession, context.CancelFunc, <-chan error) {
 	t.Helper()
+	return connectTestServer(t, server.New(cfg))
+}
 
-	srv := server.New(cfg)
+func connectTestServer(t *testing.T, srv *server.Server) (*mcp.ClientSession, context.CancelFunc, <-chan error) {
+	t.Helper()
+
 	clientTransport, serverTransport := mcp.NewInMemoryTransports()
 
 	serverCtx, cancelServer := context.WithCancel(context.Background())
@@ -459,6 +466,90 @@ func TestServerRegistersAndCallsOptionalTools(t *testing.T) {
 			t.Fatal("expected IsError=true for disallowed host")
 		}
 	})
+}
+
+func TestMCPPanicRecoveryMiddleware(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{
+		Level: slog.LevelError,
+	}))
+
+	srv := server.New(server.Config{
+		Name:    "go-mcp-starter-test",
+		Version: "0.1.0",
+		Logger:  logger,
+	})
+
+	type panicInput struct{}
+	type panicOutput struct{}
+	mcp.AddTool(
+		srv.MCPServer(),
+		&mcp.Tool{
+			Name:        "panic_tool",
+			Description: "Test tool that deliberately panics.",
+		},
+		func(_ context.Context, _ *mcp.CallToolRequest, _ panicInput) (*mcp.CallToolResult, panicOutput, error) {
+			panic("sensitive internal boom: secret-db-password")
+		},
+	)
+
+	session, _, _ := connectTestServer(t, srv)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1. Calling the panicking tool must not crash the server and must return a sanitized JSON-RPC internal error.
+	_, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "panic_tool",
+		Arguments: map[string]any{},
+	})
+	if err == nil {
+		t.Fatal("expected error from panicking tool, got nil")
+	}
+
+	var rpcErr *jsonrpc.Error
+	if !errors.As(err, &rpcErr) {
+		t.Fatalf("expected *jsonrpc.Error, got %T: %v", err, err)
+	}
+	if rpcErr.Code != jsonrpc.CodeInternalError {
+		t.Fatalf("JSON-RPC error code = %d, want %d", rpcErr.Code, jsonrpc.CodeInternalError)
+	}
+	for _, leaked := range []string{"sensitive internal boom", "secret-db-password", "goroutine"} {
+		if strings.Contains(err.Error(), leaked) {
+			t.Fatalf("client error leaked internal detail %q: %v", leaked, err)
+		}
+	}
+
+	logOutput := logBuf.String()
+	for _, want := range []string{`"level":"ERROR"`, `"method":"tools/call"`, `"stack"`, "sensitive internal boom"} {
+		if !strings.Contains(logOutput, want) {
+			t.Fatalf("expected panic log to contain %q, got:\n%s", want, logOutput)
+		}
+	}
+
+	// 2. Subsequent normal tool calls on the same server/session must still succeed.
+	res, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      server.HealthCheckToolName,
+		Arguments: map[string]any{"echo": "still alive"},
+	})
+	if err != nil {
+		t.Fatalf("subsequent health_check failed after panic: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("expected health_check IsError=false after panic, got true: %#v", res.Content)
+	}
+
+	rawStructured, err := json.Marshal(res.StructuredContent)
+	if err != nil {
+		t.Fatalf("marshal health_check StructuredContent: %v", err)
+	}
+	var got server.HealthCheckOutput
+	if err := json.Unmarshal(rawStructured, &got); err != nil {
+		t.Fatalf("unmarshal health_check output: %v", err)
+	}
+	if got.Status != "ok" || got.Echo != "still alive" {
+		t.Fatalf("unexpected health_check output after panic: %+v", got)
+	}
 }
 
 func assertHealthOutput(t *testing.T, got server.HealthCheckOutput, wantService, wantVersion, wantTimestamp, wantEcho string) {

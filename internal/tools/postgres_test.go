@@ -25,6 +25,7 @@ type mockSQLRows struct {
 	iterErr error
 	closed  bool
 	scanErr error
+	onClose func()
 }
 
 func (r *mockSQLRows) Columns() ([]string, error) {
@@ -60,6 +61,9 @@ func (r *mockSQLRows) Err() error {
 
 func (r *mockSQLRows) Close() error {
 	r.closed = true
+	if r.onClose != nil {
+		r.onClose()
+	}
 	return nil
 }
 
@@ -565,6 +569,50 @@ func TestPostgresToolRowTruncation(t *testing.T) {
 		}
 		if out.RowCount != 5 || !out.Truncated {
 			t.Fatalf("got RowCount=%d Truncated=%v, want 5/true", out.RowCount, out.Truncated)
+		}
+	})
+
+	t.Run("cancels query context before rows.Close when truncated", func(t *testing.T) {
+		var (
+			closeCalled   bool
+			ctxErrAtClose error
+		)
+
+		pgTool := tools.NewPostgresTool(tools.PostgresConfig{
+			DB: &mockSQLDB{
+				beginFn: func(_ context.Context, _ *sql.TxOptions) (tools.SQLReadOnlyTx, error) {
+					return &mockSQLTx{
+						queryFn: func(queryCtx context.Context, _ string, _ ...any) (tools.SQLRows, error) {
+							return &mockSQLRows{
+								cols: []string{"n"},
+								data: [][]any{{1}, {2}, {3}, {4}},
+								onClose: func() {
+									closeCalled = true
+									ctxErrAtClose = queryCtx.Err()
+								},
+							}, nil
+						},
+					}, nil
+				},
+			},
+			MaxRows:      2,
+			QueryTimeout: 5 * time.Second,
+		})
+
+		out, err := pgTool.Execute(context.Background(), tools.QueryPostgresInput{
+			SQL: "SELECT n FROM big_table",
+		})
+		if err != nil {
+			t.Fatalf("Execute failed: %v", err)
+		}
+		if !out.Truncated || out.RowCount != 2 {
+			t.Fatalf("got RowCount=%d Truncated=%v, want 2/true", out.RowCount, out.Truncated)
+		}
+		if !closeCalled {
+			t.Fatal("expected rows.Close to be called")
+		}
+		if !errors.Is(ctxErrAtClose, context.Canceled) {
+			t.Fatalf("queryCtx.Err() inside rows.Close() = %v, want context.Canceled", ctxErrAtClose)
 		}
 	})
 }

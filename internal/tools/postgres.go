@@ -268,6 +268,12 @@ func (p *PostgresTool) Execute(ctx context.Context, input QueryPostgresInput) (Q
 		return QueryPostgresOutput{}, fmt.Errorf("query canceled or timed out: %w", err)
 	}
 
+	if truncated {
+		// Cancel queryCtx before deferred rows.Close() executes (LIFO order) so
+		// pgx aborts the remaining server-side result set instead of draining it.
+		cancel()
+	}
+
 	out := QueryPostgresOutput{
 		Columns:    cols,
 		Rows:       resultRows,

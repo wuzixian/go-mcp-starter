@@ -19,7 +19,7 @@ run-stdio: ## Run the MCP server locally in stdio mode
 	go run ./cmd/server --transport stdio
 
 run-http: ## Run the MCP server locally in Streamable HTTP mode
-	go run ./cmd/server --transport http --addr :8080
+	go run ./cmd/server --transport http --addr 127.0.0.1:8080
 
 test: ## Run all tests with race detector enabled
 	go test -v -race ./...

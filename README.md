@@ -10,8 +10,8 @@
 
 - **Dual Transport (Stdio + Streamable HTTP)**: Runs natively over `stdin`/`stdout` for local desktop/IDE clients or over the official SDK's Streamable HTTP transport (`/mcp`, stateless by default for horizontal scaling) with an unauthenticated `GET /healthz` probe.
 - **Constant-Time Bearer Authentication**: Protects `/mcp` using `crypto/subtle.ConstantTimeCompare` against strict `Authorization: Bearer <token>` headers, returns `401 Unauthorized` with `WWW-Authenticate: Bearer`, and logs an explicit warning when HTTP mode is started without a token.
-- **Production HTTP Middleware**:
-  - **Panic Recovery**: Catches handler panics, logs stack traces via `slog` to `stderr`, and returns a generic `500` JSON response without leaking internals.
+- **Production Middleware & Panic Safety**:
+  - **Dual-Layer Panic Recovery**: Both the HTTP layer (`RecoveryMiddleware`, returning generic `500` JSON) and the MCP protocol layer (`AddReceivingMiddleware`, returning sanitized JSON-RPC `-32603` internal errors across Stdio and Streamable HTTP) catch handler panics and log stack traces via `slog` to `stderr` without leaking internals.
   - **Secret-Safe Request Logging**: Records `method`, `path`, `status`, `duration_ms`, and `remote_addr` as JSON to `stderr` while never logging `Authorization`, cookies, API keys, or query strings; preserves `http.Flusher` / `http.ResponseController` for SSE streaming.
 - **Multi-Layer Read-Only PostgreSQL (`query_postgres`)**: Opt-in tool backed by `pgx/v5/stdlib` combining lexical SQL validation, `sql.TxOptions{ReadOnly: true}` transactions, query timeouts, row caps, and least-privilege DB role isolation in Docker Compose.
 - **Anti-SSRF REST API Proxy (`call_rest_api`)**: Opt-in outbound HTTP(S) tool enforcing strict host allowlists, proxy-bypass prevention, custom `DialContext` private/link-local/loopback/CGNAT/NAT64 IP blocking, DNS-rebinding defense, redirect allowlist re-validation, response body caps, and single-retry backoff for transient `GET` failures.
@@ -32,7 +32,7 @@ flowchart LR
         direction TB
         STDIO["Stdio Transport<br/>(JSON-RPC over stdin/stdout)"]
 
-        subgraph HTTP["Streamable HTTP Server (:8080)"]
+        subgraph HTTP["Streamable HTTP Server (127.0.0.1:8080)"]
             LOG["RequestLoggingMiddleware<br/>(JSON stderr, zero secrets)"]
             REC["RecoveryMiddleware<br/>(stack to stderr, generic 500)"]
             HEALTH["GET /healthz<br/>(unauthenticated probe)"]
@@ -43,7 +43,7 @@ flowchart LR
             REC --> AUTH --> MCPH
         end
 
-        CORE["MCP Server Core<br/>(Config Precedence: Flags > Env > Defaults)"]
+        CORE["MCP Server Core<br/>(Panic Recovery + Flags > Env > Defaults)"]
 
         subgraph Tools["Registered Tools"]
             T1["health_check<br/>(always enabled)"]
@@ -192,7 +192,7 @@ Configuration precedence is strictly deterministic: **CLI flags > Environment va
 | Environment Variable | CLI Flag | Default | Description |
 | --- | --- | --- | --- |
 | `MCP_TRANSPORT` | `--transport` | `stdio` | Transport mode: `stdio` or `http` |
-| `MCP_ADDR` | `--addr` | `:8080` | TCP listen address when `MCP_TRANSPORT=http` |
+| `MCP_ADDR` | `--addr` | `127.0.0.1:8080` | TCP listen address when `MCP_TRANSPORT=http` (loopback only by default; set `:8080` with `MCP_AUTH_TOKEN` for container/public deployments) |
 | `MCP_AUTH_TOKEN` | `--auth-token` | *(empty)* | Optional Bearer token required for `/mcp` requests in `http` mode |
 | `MCP_STATELESS` | `--stateless` | `true` | Run Streamable HTTP in stateless mode for horizontal container scaling |
 | `MCP_LOG_LEVEL` | `--log-level` | `info` | Structured JSON log level on `stderr`: `debug`, `info`, `warn`, `error` |
@@ -267,13 +267,15 @@ Proxies `GET`, `POST`, `PUT`, `PATCH`, or `DELETE` requests strictly to allowlis
 ## Security Design
 
 1. **Authentication & Transport Hygiene**
+   - HTTP mode binds exclusively to loopback (`127.0.0.1:8080`) by default to prevent accidental LAN or public exposure; container and public deployments should explicitly set `MCP_ADDR=:8080` and configure `MCP_AUTH_TOKEN`.
    - `/mcp` Bearer validation compares SHA-256 digests with `crypto/subtle.ConstantTimeCompare` (eliminating both value and length timing side channels) and rejects duplicate `Authorization` headers.
    - `GET /healthz` stays unauthenticated for Kubernetes/Docker probes while exposing only non-sensitive liveness metadata.
    - `ReadHeaderTimeout` (10s) and `IdleTimeout` (120s) mitigate slowloris/idle-socket exhaustion while keeping `WriteTimeout` unset so long-lived SSE streams are not terminated prematurely.
 2. **Panic Safety & Secret-Free Observability**
    - All logs are JSON-formatted via `log/slog` and written exclusively to `stderr` so Stdio JSON-RPC frames on `stdout` are never corrupted.
    - `RequestLoggingMiddleware` never logs request headers (`Authorization`, `Cookie`, `X-API-Key`), query parameters, or bodies.
-   - `RecoveryMiddleware` logs full stack traces only to `stderr` and returns a generic `{"error":"internal server error"}` HTTP 500 payload to clients.
+   - HTTP `RecoveryMiddleware` logs full stack traces only to `stderr` and returns a generic `{"error":"internal server error"}` HTTP 500 payload to clients.
+   - MCP receiving middleware (`AddReceivingMiddleware`) wraps every MCP request and tool handler in both Stdio and Streamable HTTP modes, logging panics with `method` and stack trace to `stderr` and returning a sanitized JSON-RPC `-32603` internal error without crashing the process or leaking stack traces.
 3. **PostgreSQL Read-Only Defense-in-Depth (`query_postgres`)**
    - **Layer 1 — Lexical SQL Validator**: Strips `--` line comments and nested `/* ... */` block comments while respecting `'...'`, `E'...'`, `$$...$$` / `$tag$...$tag$` dollar-quoted literals (aligned with PostgreSQL's lexer), and `"..."` identifiers; rejects NUL bytes, Unicode-escaped identifiers (`U&"..."`), multi-statement semicolon chaining, row-locking clauses (`FOR SHARE`/`FOR KEY SHARE`), and dangerous server/admin/dynamic-SQL functions (`pg_read_file`, `lo_*`, `dblink*`, `pg_terminate_backend`, `query_to_xml*`, `set_config`, advisory locks); allows only `SELECT`, `WITH ... SELECT`, or `EXPLAIN SELECT/WITH`; blocks write/DDL/DCL keywords (`INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `CREATE`, `TRUNCATE`, `GRANT`, `REVOKE`, `COPY`, `CALL`, `DO`, `MERGE`, `INTO`) anywhere in the statement, including writable CTEs.
    - **Layer 2 — Read-Only Transaction**: Executes every query inside `sql.TxOptions{ReadOnly: true}` and rolls back on completion.
@@ -306,7 +308,7 @@ make vet           # Run go vet ./...
 make test          # Run go test -v -race ./...
 make build         # Build binary to bin/go-mcp-starter
 make run-stdio     # Run locally in Stdio mode
-make run-http      # Run locally in Streamable HTTP mode (:8080)
+make run-http      # Run locally in Streamable HTTP mode (127.0.0.1:8080)
 make docker-build  # Build the production multi-stage Docker image
 make up            # Start PostgreSQL + HTTP MCP server via Docker Compose
 make down          # Stop Docker Compose stack

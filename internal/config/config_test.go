@@ -28,6 +28,9 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Transport != config.TransportStdio {
 		t.Errorf("Transport = %q, want %q", cfg.Transport, config.TransportStdio)
 	}
+	if config.DefaultAddr != "127.0.0.1:8080" {
+		t.Errorf("DefaultAddr = %q, want %q (loopback default)", config.DefaultAddr, "127.0.0.1:8080")
+	}
 	if cfg.Addr != config.DefaultAddr {
 		t.Errorf("Addr = %q, want %q", cfg.Addr, config.DefaultAddr)
 	}

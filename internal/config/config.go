@@ -21,7 +21,7 @@ const (
 	TransportHTTP = "http"
 
 	DefaultTransport        = TransportStdio
-	DefaultAddr             = ":8080"
+	DefaultAddr             = "127.0.0.1:8080"
 	DefaultStateless        = true
 	DefaultLogLevel         = "info"
 	DefaultPGMaxRows        = 100
