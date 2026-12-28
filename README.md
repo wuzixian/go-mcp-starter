@@ -21,6 +21,8 @@
 
 ## Architecture
 
+### System Overview
+
 ```mermaid
 flowchart LR
     subgraph Clients["MCP Clients"]
@@ -68,6 +70,52 @@ flowchart LR
     APP -->|"HTTPS / HTTP"| LOG
     T2 -->|"pgx/v5 ReadOnly Tx"| PG
     T3 -->|"Validated Public IP"| API
+```
+
+### End-to-End Request Flow
+
+Streamable HTTP `POST /mcp` (`tools/call`) lifecycle from client request through HTTP middleware, constant-time Bearer authentication, MCP protocol-level panic recovery, tool execution, and redacted `stderr` logging:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client as MCP Client
+    participant Log as RequestLogging<br/>Middleware
+    participant Rec as Recovery<br/>Middleware
+    participant Auth as BearerAuth<br/>Middleware
+    participant HTTP as StreamableHTTP<br/>Handler
+    participant MCP as MCP Receiving<br/>Middleware
+    participant Tool as Tool Handler
+    participant Down as Downstream
+
+    Client->>Log: POST /mcp<br/>(Bearer token, tools/call)
+    Log->>Rec: Wrap statusResponseWriter<br/>(preserves Flusher)
+    Rec->>Auth: Guard HTTP panics<br/>(stderr stack, 500 JSON)
+    Auth->>Auth: Single Bearer header +<br/>SHA-256 constant-time check
+
+    alt Missing or invalid Bearer token
+        Auth-->>Log: 401 Unauthorized<br/>(WWW-Authenticate Bearer)
+        Note over Log: Redacted JSON log to stderr<br/>(no headers, tokens, or queries)
+        Log-->>Client: 401 Unauthorized JSON
+    else Valid Bearer token
+        Auth->>HTTP: Forward authenticated POST /mcp
+        HTTP->>MCP: Route JSON-RPC tools/call<br/>(stateless by default)
+        MCP->>Tool: Invoke tool with protocol panic<br/>recovery (-32603 on panic)
+
+        alt query_postgres
+            Tool->>Down: Validate SQL + BeginTx(ReadOnly)<br/>against PostgreSQL
+            Down-->>Tool: Rows within timeout & max_rows<br/>(early cancel + Rollback)
+        else call_rest_api
+            Tool->>Down: Allowlist + Anti-SSRF DialContext<br/>to allowlisted REST API
+            Down-->>Tool: Response via redirect checks,<br/>LimitReader cap & 1 GET retry
+        end
+
+        Tool-->>MCP: Structured JSON output
+        MCP-->>HTTP: JSON-RPC result<br/>(or sanitized -32603 error)
+        HTTP-->>Log: HTTP 200 structured JSON
+        Note over Log: Redacted JSON log to stderr<br/>(method, path, status,<br/>duration_ms, remote_addr)
+        Log-->>Client: HTTP 200 structured JSON
+    end
 ```
 
 ---
@@ -265,6 +313,53 @@ Proxies `GET`, `POST`, `PUT`, `PATCH`, or `DELETE` requests strictly to allowlis
 ---
 
 ## Security Design
+
+### Defense-in-Depth Security Flows
+
+Parallel request-hardening pipelines enforced by `query_postgres` and `call_rest_api`:
+
+```mermaid
+flowchart TB
+    subgraph PG["query_postgres — 4-Layer Read-Only Guard"]
+        direction TB
+        PG_IN(["SQL Input"])
+        PG1["SQL Length & NUL Check<br/>Max 64 KiB, reject NUL bytes"]
+        PG2["Layer 1: Lexical SQL Validator<br/>Strip comments & dollar-quoted strings<br/>Block multi-statements, write keywords,<br/>dangerous functions & row locks"]
+        PG3["Layer 2: Read-Only Transaction<br/>sql.TxOptions{ReadOnly: true}<br/>Always defer tx.Rollback()"]
+        PG4["Layer 3: Timeout & Row Cap<br/>context.WithTimeout & max_rows cap<br/>Early ctx cancel on truncation"]
+        PG5[("Layer 4: mcp_readonly DB Role<br/>Least-privilege SELECT-only grants")]
+        PG_ERR["Reject Query<br/>Error + stderr warn log"]
+
+        PG_IN --> PG1
+        PG1 -->|"Pass"| PG2
+        PG1 -->|"Fail"| PG_ERR
+        PG2 -->|"SELECT / WITH / EXPLAIN"| PG3
+        PG2 -->|"Blocked"| PG_ERR
+        PG3 --> PG4 --> PG5
+    end
+
+    subgraph REST["call_rest_api — Anti-SSRF Guard"]
+        direction TB
+        REST_IN(["HTTP Request Input"])
+        R1["Method, Header, Scheme & Host Allowlist<br/>GET/POST/PUT/PATCH/DELETE, http/https<br/>No userinfo or Host override<br/>MCP_ALLOWED_HOSTS & Proxy: nil"]
+        R2["Custom DialContext DNS & Blocked IP Filter<br/>Block Loopback, Private, Link-Local,<br/>CGNAT, NAT64, 6to4, Teredo,<br/>Zoned IPv6 & reserved ranges"]
+        R3["Direct Validated IP Dial<br/>Connect directly to validated IP<br/>Mitigates DNS rebinding"]
+        R4["Redirect Re-validation & Header Strip<br/>Max 10 hops, allowlist re-check<br/>Block HTTPS-to-HTTP downgrade<br/>Strip cross-origin auth & cookies"]
+        R5["io.LimitReader Cap & Single GET Retry<br/>Cap body up to 10 MiB<br/>1 GET retry on network or 502/503/504"]
+        REST_ERR["Block Request<br/>Error; warn-log SSRF/redirects"]
+
+        REST_IN --> R1
+        R1 -->|"Allowed"| R2
+        R1 -->|"Denied"| REST_ERR
+        R2 -->|"Public IPs Only"| R3
+        R2 -->|"Blocked IP"| REST_ERR
+        R3 --> R4
+        R4 -->|"Allowed"| R5
+        R4 -->|"Blocked"| REST_ERR
+    end
+```
+
+### Security Controls
 
 1. **Authentication & Transport Hygiene**
    - HTTP mode binds exclusively to loopback (`127.0.0.1:8080`) by default to prevent accidental LAN or public exposure; container and public deployments should explicitly set `MCP_ADDR=:8080` and configure `MCP_AUTH_TOKEN`.
