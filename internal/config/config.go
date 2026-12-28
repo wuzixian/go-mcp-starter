@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/netip"
 	"os"
@@ -27,7 +28,8 @@ const (
 	MaxPGMaxRows            = 1000
 	DefaultPGQueryTimeout   = 5 * time.Second
 	DefaultHTTPTimeout      = 10 * time.Second
-	DefaultHTTPMaxBodyBytes = int64(1 << 20) // 1 MiB (1048576 bytes)
+	DefaultHTTPMaxBodyBytes = int64(1 << 20)  // 1 MiB (1048576 bytes)
+	MaxHTTPMaxBodyBytes     = int64(10 << 20) // 10 MiB (10485760 bytes)
 
 	EnvTransport        = "MCP_TRANSPORT"
 	EnvAddr             = "MCP_ADDR"
@@ -72,6 +74,30 @@ func (c Config) PostgresEnabled() bool {
 // RestAPIEnabled reports whether the allowlisted REST API proxy tool should be registered.
 func (c Config) RestAPIEnabled() bool {
 	return len(c.AllowedHosts) > 0
+}
+
+// LogValue implements slog.LogValuer so sensitive fields (AuthToken, PostgresDSN)
+// are always redacted if Config is logged.
+func (c Config) LogValue() slog.Value {
+	redact := func(s string) string {
+		if s == "" {
+			return ""
+		}
+		return "[REDACTED]"
+	}
+	return slog.GroupValue(
+		slog.String("transport", c.Transport),
+		slog.String("addr", c.Addr),
+		slog.String("auth_token", redact(c.AuthToken)),
+		slog.Bool("stateless", c.Stateless),
+		slog.String("log_level", c.LogLevel),
+		slog.String("postgres_dsn", redact(c.PostgresDSN)),
+		slog.Int("pg_max_rows", c.PGMaxRows),
+		slog.Duration("pg_query_timeout", c.PGQueryTimeout),
+		slog.Int("allowed_hosts_count", len(c.AllowedHosts)),
+		slog.Duration("http_timeout", c.HTTPTimeout),
+		slog.Int64("http_max_body_bytes", c.HTTPMaxBodyBytes),
+	)
 }
 
 // LoadFromOS loads configuration from os.Args[1:] and process environment variables,
@@ -268,8 +294,8 @@ func (c *Config) normalizeAndValidate() error {
 	if c.HTTPTimeout <= 0 {
 		return fmt.Errorf("invalid http-timeout %v: must be positive", c.HTTPTimeout)
 	}
-	if c.HTTPMaxBodyBytes <= 0 {
-		return fmt.Errorf("invalid http-max-body-bytes %d: must be positive", c.HTTPMaxBodyBytes)
+	if c.HTTPMaxBodyBytes <= 0 || c.HTTPMaxBodyBytes > MaxHTTPMaxBodyBytes {
+		return fmt.Errorf("invalid http-max-body-bytes %d: must be between 1 and %d", c.HTTPMaxBodyBytes, MaxHTTPMaxBodyBytes)
 	}
 
 	return nil
@@ -307,8 +333,13 @@ func parseAllowedHosts(raw string) ([]string, error) {
 
 func validateAllowedHostEntry(entry string) error {
 	if strings.Contains(entry, "://") ||
-		strings.ContainsAny(entry, "/?#@ \t\r\n") {
-		return errors.New("must be a bare host or host:port without scheme, path, or whitespace")
+		strings.ContainsAny(entry, "/?#@\\%* \t\r\n") {
+		return errors.New("must be a bare host or host:port without scheme, path, wildcard, or whitespace")
+	}
+	for i := 0; i < len(entry); i++ {
+		if entry[i] < 0x20 || entry[i] == 0x7f {
+			return errors.New("must not contain control characters")
+		}
 	}
 
 	// Allow host:port form (including bracketed IPv6 like [::1]:8080).
@@ -316,20 +347,39 @@ func validateAllowedHostEntry(entry string) error {
 		if strings.TrimSpace(host) == "" {
 			return errors.New("empty host")
 		}
+		if strings.ContainsAny(host, "[]") {
+			return errors.New("invalid brackets in host")
+		}
 		port, portErr := strconv.Atoi(portStr)
 		if portErr != nil || port < 1 || port > 65535 {
 			return fmt.Errorf("invalid port %q", portStr)
 		}
+		if strings.Contains(host, ":") {
+			if _, ipErr := netip.ParseAddr(host); ipErr != nil {
+				return errors.New("invalid IPv6 address")
+			}
+		}
 		return nil
 	}
 
-	// Bare host (hostname or IP literal).
-	trimmed := strings.TrimPrefix(strings.TrimSuffix(entry, "]"), "[")
-	if trimmed == "" {
-		return errors.New("empty host")
+	// Bracketed bare host must wrap a valid IPv6 literal with matching brackets.
+	if strings.ContainsAny(entry, "[]") {
+		if !strings.HasPrefix(entry, "[") || !strings.HasSuffix(entry, "]") {
+			return errors.New("unbalanced brackets in host")
+		}
+		inner := entry[1 : len(entry)-1]
+		if inner == "" || strings.ContainsAny(inner, "[]") {
+			return errors.New("invalid bracketed host")
+		}
+		addr, err := netip.ParseAddr(inner)
+		if err != nil || !addr.Is6() {
+			return errors.New("bracketed host must be a valid IPv6 address")
+		}
+		return nil
 	}
-	if strings.Contains(trimmed, ":") {
-		if _, err := netip.ParseAddr(trimmed); err != nil {
+
+	if strings.Contains(entry, ":") {
+		if _, err := netip.ParseAddr(entry); err != nil {
 			return errors.New("invalid host or IPv6 address")
 		}
 	}

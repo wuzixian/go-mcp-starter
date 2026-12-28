@@ -41,8 +41,9 @@ type Config struct {
 
 // Server wraps the underlying MCP server with application configuration and tool registrations.
 type Server struct {
-	cfg Config
-	mcp *mcp.Server
+	cfg      Config
+	mcp      *mcp.Server
+	restTool *tools.RestTool
 }
 
 // HealthCheckInput defines the input arguments for the health_check tool.
@@ -108,6 +109,13 @@ func (s *Server) Run(ctx context.Context, transport mcp.Transport) error {
 	return s.mcp.Run(ctx, transport)
 }
 
+// Close releases background resources owned by registered tools (such as idle HTTP connections).
+func (s *Server) Close() {
+	if s.restTool != nil {
+		s.restTool.Close()
+	}
+}
+
 func (s *Server) registerTools() {
 	destructive := false
 	openWorld := false
@@ -147,7 +155,7 @@ func (s *Server) registerTools() {
 		if restCfg.Logger == nil {
 			restCfg.Logger = s.cfg.Logger
 		}
-		tools.RegisterRestTool(s.mcp, restCfg)
+		s.restTool = tools.RegisterRestTool(s.mcp, restCfg)
 		s.cfg.Logger.Info("registered MCP tool",
 			slog.String("tool", tools.CallRESTAPIToolName),
 			slog.Int("allowed_hosts_count", len(restCfg.AllowedHosts)),

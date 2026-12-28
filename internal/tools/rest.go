@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -21,16 +22,43 @@ const (
 	CallRESTAPIToolName = "call_rest_api"
 
 	DefaultHTTPTimeout      = 10 * time.Second
-	DefaultHTTPMaxBodyBytes = int64(1 << 20) // 1 MiB (1048576 bytes)
+	DefaultHTTPMaxBodyBytes = int64(1 << 20)  // 1 MiB (1048576 bytes)
+	MaxHTTPMaxBodyBytes     = int64(10 << 20) // 10 MiB (10485760 bytes)
 	DefaultHTTPRetryBackoff = 200 * time.Millisecond
 	maxHTTPRedirects        = 10
 )
 
 var (
-	cgnatPrefix    = netip.MustParsePrefix("100.64.0.0/10")
-	thisNetPrefix  = netip.MustParsePrefix("0.0.0.0/8")
-	reservedV4     = netip.MustParsePrefix("240.0.0.0/4")
-	nat64WellKnown = netip.MustParsePrefix("64:ff9b::/96")
+	blockedV4Prefixes = []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),       // RFC 1122 "this network"
+		netip.MustParsePrefix("100.64.0.0/10"),   // RFC 6598 CGNAT / shared address space
+		netip.MustParsePrefix("192.0.0.0/24"),    // RFC 6890 IETF protocol assignments
+		netip.MustParsePrefix("192.0.2.0/24"),    // RFC 5737 TEST-NET-1
+		netip.MustParsePrefix("192.88.99.0/24"),  // RFC 7526 6to4 relay anycast
+		netip.MustParsePrefix("198.18.0.0/15"),   // RFC 2544 benchmarking
+		netip.MustParsePrefix("198.51.100.0/24"), // RFC 5737 TEST-NET-2
+		netip.MustParsePrefix("203.0.113.0/24"),  // RFC 5737 TEST-NET-3
+		netip.MustParsePrefix("240.0.0.0/4"),     // RFC 1112 reserved + broadcast
+	}
+	blockedV6Prefixes = []netip.Prefix{
+		netip.MustParsePrefix("::ffff:0:0:0/96"), // RFC 2765 IPv4-translated
+		netip.MustParsePrefix("64:ff9b::/96"),    // RFC 6052 NAT64 well-known
+		netip.MustParsePrefix("64:ff9b:1::/48"),  // RFC 8215 NAT64 local-use
+		netip.MustParsePrefix("100::/64"),        // RFC 6666 discard-only
+		netip.MustParsePrefix("2001::/23"),       // RFC 6890 IETF assignments (incl. Teredo)
+		netip.MustParsePrefix("2001:db8::/32"),   // RFC 3849 documentation
+		netip.MustParsePrefix("2002::/16"),       // RFC 3056 6to4 (embeds IPv4)
+		netip.MustParsePrefix("fec0::/10"),       // RFC 3879 deprecated site-local
+	}
+	sensitiveRedirectHeaders = []string{
+		"Authorization",
+		"Proxy-Authorization",
+		"Cookie",
+		"Cookie2",
+		"X-Api-Key",
+		"Api-Key",
+		"X-Auth-Token",
+	}
 )
 
 type ssrfBlockedError struct {
@@ -103,6 +131,9 @@ func NewRestTool(cfg RestConfig) *RestTool {
 	if cfg.MaxBodyBytes <= 0 {
 		cfg.MaxBodyBytes = DefaultHTTPMaxBodyBytes
 	}
+	if cfg.MaxBodyBytes > MaxHTTPMaxBodyBytes {
+		cfg.MaxBodyBytes = MaxHTTPMaxBodyBytes
+	}
 	if cfg.RetryBackoff <= 0 {
 		cfg.RetryBackoff = DefaultHTTPRetryBackoff
 	}
@@ -133,9 +164,26 @@ func NewRestTool(cfg RestConfig) *RestTool {
 					reason: fmt.Sprintf("stopped after %d redirects", maxHTTPRedirects),
 				}
 			}
-			if _, err := r.validateTargetURL(req.URL.String()); err != nil {
+			nextURL, err := r.validateTargetURL(req.URL.String())
+			if err != nil {
 				return &redirectBlockedError{
 					reason: fmt.Sprintf("redirect target rejected: %v", err),
+				}
+			}
+			if len(via) > 0 {
+				allSameOrigin := true
+				for _, prev := range via {
+					if strings.EqualFold(prev.URL.Scheme, "https") && strings.EqualFold(nextURL.Scheme, "http") {
+						return &redirectBlockedError{
+							reason: "redirect target rejected: HTTPS to HTTP scheme downgrade is not allowed",
+						}
+					}
+					if !sameOrigin(prev.URL, nextURL) {
+						allSameOrigin = false
+					}
+				}
+				if !allSameOrigin {
+					stripSensitiveHeaders(req.Header)
 				}
 			}
 			return nil
@@ -143,6 +191,13 @@ func NewRestTool(cfg RestConfig) *RestTool {
 	}
 
 	return r
+}
+
+// Close releases idle HTTP connections held by the underlying transport.
+func (r *RestTool) Close() {
+	if r != nil && r.client != nil {
+		r.client.CloseIdleConnections()
+	}
 }
 
 // RegisterRestTool registers call_rest_api on the provided MCP server.
@@ -223,21 +278,35 @@ func (r *RestTool) Execute(ctx context.Context, input CallRESTAPIInput) (CallRES
 			return CallRESTAPIOutput{}, fmt.Errorf("build HTTP request: %w", reqErr)
 		}
 		for k, v := range input.Headers {
-			req.Header.Set(k, v)
+			req.Header.Set(strings.TrimSpace(k), v)
 		}
 
 		resp, err = r.client.Do(req)
 		if err != nil {
+			// Close response body even on error (e.g. CheckRedirect rejections return a non-nil resp).
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+				resp = nil
+			}
 			if attempt+1 < maxAttempts && shouldRetryError(callCtx, err) {
 				r.cfg.Logger.DebugContext(callCtx, "retrying GET request after transient error",
 					slog.String("tool", CallRESTAPIToolName),
 					slog.String("host", targetURL.Hostname()),
-					slog.Any("error", err),
+					slog.String("error", redactURLError(err)),
 				)
 				if sleepErr := sleepWithContext(callCtx, r.cfg.RetryBackoff); sleepErr != nil {
 					return CallRESTAPIOutput{}, fmt.Errorf("request failed before retry: %w", sleepErr)
 				}
 				continue
+			}
+			var ssrfErr *ssrfBlockedError
+			var redirErr *redirectBlockedError
+			if errors.As(err, &ssrfErr) || errors.As(err, &redirErr) {
+				r.cfg.Logger.WarnContext(ctx, "blocked outbound call_rest_api request",
+					slog.String("tool", CallRESTAPIToolName),
+					slog.String("host", targetURL.Hostname()),
+					slog.String("reason", redactURLError(err)),
+				)
 			}
 			return CallRESTAPIOutput{}, fmt.Errorf("HTTP request failed: %w", err)
 		}
@@ -300,9 +369,10 @@ func (r *RestTool) Execute(ctx context.Context, input CallRESTAPIInput) (CallRES
 }
 
 // IsBlockedIP reports whether ip belongs to a private, loopback, link-local,
-// unspecified, multicast, CGNAT, NAT64, or reserved range blocked by SSRF protection.
+// unspecified, multicast, CGNAT, NAT64, tunnel, zoned, or reserved range blocked
+// by SSRF protection.
 func IsBlockedIP(ip netip.Addr) bool {
-	if !ip.IsValid() {
+	if !ip.IsValid() || ip.Zone() != "" {
 		return true
 	}
 	ip = ip.Unmap()
@@ -317,11 +387,19 @@ func IsBlockedIP(ip netip.Addr) bool {
 	}
 
 	if ip.Is4() {
-		return cgnatPrefix.Contains(ip) ||
-			thisNetPrefix.Contains(ip) ||
-			reservedV4.Contains(ip)
+		for _, p := range blockedV4Prefixes {
+			if p.Contains(ip) {
+				return true
+			}
+		}
+		return false
 	}
-	return nat64WellKnown.Contains(ip)
+	for _, p := range blockedV6Prefixes {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *RestTool) safeDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -344,6 +422,9 @@ func (r *RestTool) safeDialContext(ctx context.Context, network, addr string) (n
 		}
 		for _, ia := range ipAddrs {
 			if ipAddr, ok := netip.AddrFromSlice(ia.IP); ok {
+				if ia.Zone != "" {
+					ipAddr = ipAddr.WithZone(ia.Zone)
+				}
 				addrs = append(addrs, ipAddr)
 			}
 		}
@@ -370,6 +451,9 @@ func (r *RestTool) safeDialContext(ctx context.Context, network, addr string) (n
 
 	var lastErr error
 	for _, ip := range addrs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		target := net.JoinHostPort(ip.Unmap().String(), port)
 		conn, dialErr := dialer.DialContext(ctx, network, target)
 		if dialErr == nil {
@@ -400,9 +484,18 @@ func (r *RestTool) validateTargetURL(rawURL string) (*url.URL, error) {
 		return nil, errors.New("URL userinfo is not allowed")
 	}
 
-	hostname := strings.ToLower(u.Hostname())
+	hostname := normalizeHostLiteral(u.Hostname())
 	if hostname == "" {
 		return nil, errors.New("URL host must not be empty")
+	}
+
+	if p := u.Port(); p != "" {
+		portNum, portErr := strconv.Atoi(p)
+		if portErr != nil || portNum < 1 || portNum > 65535 {
+			return nil, fmt.Errorf("invalid URL port %q", p)
+		}
+	} else if strings.HasSuffix(u.Host, ":") {
+		return nil, errors.New("invalid empty URL port")
 	}
 
 	if !isHostAllowed(hostname, effectivePort(u), r.allowlist) {
@@ -410,6 +503,14 @@ func (r *RestTool) validateTargetURL(rawURL string) (*url.URL, error) {
 	}
 
 	return u, nil
+}
+
+func normalizeHostLiteral(host string) string {
+	lower := strings.ToLower(strings.TrimSpace(host))
+	if ip, err := netip.ParseAddr(lower); err == nil {
+		return ip.Unmap().String()
+	}
+	return lower
 }
 
 func parseHostAllowlist(entries []string) []allowedHostEntry {
@@ -421,16 +522,46 @@ func parseHostAllowlist(entries []string) []allowedHostEntry {
 		}
 		if host, port, err := net.SplitHostPort(entry); err == nil {
 			out = append(out, allowedHostEntry{
-				host: strings.ToLower(strings.Trim(host, "[]")),
+				host: normalizeHostLiteral(strings.Trim(host, "[]")),
 				port: port,
 			})
 			continue
 		}
 		out = append(out, allowedHostEntry{
-			host: strings.ToLower(strings.Trim(entry, "[]")),
+			host: normalizeHostLiteral(strings.Trim(entry, "[]")),
 		})
 	}
 	return out
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		normalizeHostLiteral(a.Hostname()) == normalizeHostLiteral(b.Hostname()) &&
+		effectivePort(a) == effectivePort(b)
+}
+
+func stripSensitiveHeaders(h http.Header) {
+	for _, name := range sensitiveRedirectHeaders {
+		h.Del(name)
+	}
+}
+
+func redactURLError(err error) string {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		safeURL := ue.URL
+		if parsed, parseErr := url.Parse(ue.URL); parseErr == nil {
+			parsed.User = nil
+			parsed.RawQuery = ""
+			parsed.Fragment = ""
+			safeURL = parsed.String()
+		}
+		return fmt.Sprintf("%s %q: %v", ue.Op, safeURL, ue.Err)
+	}
+	return err.Error()
 }
 
 func isHostAllowed(hostname, port string, allowlist []allowedHostEntry) bool {
@@ -469,16 +600,43 @@ func validateHTTPMethod(method string) (string, error) {
 }
 
 func validateRequestHeaders(headers map[string]string) error {
-	for k := range headers {
+	for k, v := range headers {
 		trimmed := strings.TrimSpace(k)
 		if trimmed == "" {
 			return errors.New("header name must not be empty")
 		}
+		if !isValidHeaderName(trimmed) {
+			return fmt.Errorf("invalid header name %q", trimmed)
+		}
+		if strings.ContainsAny(v, "\r\n\x00") {
+			return fmt.Errorf("header %q value contains forbidden control characters", trimmed)
+		}
 		if strings.EqualFold(trimmed, "Host") {
 			return errors.New("overriding the Host header is not allowed")
 		}
+		if strings.EqualFold(trimmed, "Content-Length") || strings.EqualFold(trimmed, "Transfer-Encoding") {
+			return fmt.Errorf("overriding the %s header is not allowed", trimmed)
+		}
 	}
 	return nil
+}
+
+// isValidHeaderName validates RFC 9110 HTTP token characters.
+func isValidHeaderName(name string) bool {
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if isAlphaNum {
+			continue
+		}
+		switch c {
+		case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+			continue
+		default:
+			return false
+		}
+	}
+	return len(name) > 0
 }
 
 func isRetryableStatus(statusCode int) bool {

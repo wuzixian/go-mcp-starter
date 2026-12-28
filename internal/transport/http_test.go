@@ -422,3 +422,11 @@ func TestStreamableHTTPEndToEndNoAuthAndStateful(t *testing.T) {
 		t.Fatalf("CallTool returned IsError=true: %#v", callRes.Content)
 	}
 }
+
+func TestServeHTTPOnListenerNilListenerReturnsError(t *testing.T) {
+	srv := server.New(server.Config{})
+	err := transport.ServeHTTPOnListener(context.Background(), nil, srv.MCPServer(), transport.HTTPOptions{})
+	if err == nil || !strings.Contains(err.Error(), "listener must not be nil") {
+		t.Fatalf("expected nil listener error, got: %v", err)
+	}
+}

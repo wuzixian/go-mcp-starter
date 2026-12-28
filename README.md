@@ -201,7 +201,7 @@ Configuration precedence is strictly deterministic: **CLI flags > Environment va
 | `MCP_PG_QUERY_TIMEOUT` | `--pg-query-timeout` | `5s` | Execution timeout for `query_postgres` queries |
 | `MCP_ALLOWED_HOSTS` | `--allowed-hosts` | *(empty)* | Comma-separated bare hosts or `host:port` allowlist (e.g., `api.github.com,httpbin.org`); enables `call_rest_api` when non-empty |
 | `MCP_HTTP_TIMEOUT` | `--http-timeout` | `10s` | Total request timeout for `call_rest_api` |
-| `MCP_HTTP_MAX_BODY_BYTES` | `--http-max-body-bytes` | `1048576` | Maximum response body size in bytes read by `call_rest_api` (1 MiB) |
+| `MCP_HTTP_MAX_BODY_BYTES` | `--http-max-body-bytes` | `1048576` | Maximum response body size in bytes read by `call_rest_api` (`1`–`10485760`, default 1 MiB) |
 
 Docker Compose also reads `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, and `MCP_PORT` from `.env` (see [`.env.example`](.env.example)).
 
@@ -267,7 +267,7 @@ Proxies `GET`, `POST`, `PUT`, `PATCH`, or `DELETE` requests strictly to allowlis
 ## Security Design
 
 1. **Authentication & Transport Hygiene**
-   - `/mcp` Bearer validation uses `crypto/subtle.ConstantTimeCompare` to eliminate timing side channels.
+   - `/mcp` Bearer validation compares SHA-256 digests with `crypto/subtle.ConstantTimeCompare` (eliminating both value and length timing side channels) and rejects duplicate `Authorization` headers.
    - `GET /healthz` stays unauthenticated for Kubernetes/Docker probes while exposing only non-sensitive liveness metadata.
    - `ReadHeaderTimeout` (10s) and `IdleTimeout` (120s) mitigate slowloris/idle-socket exhaustion while keeping `WriteTimeout` unset so long-lived SSE streams are not terminated prematurely.
 2. **Panic Safety & Secret-Free Observability**
@@ -275,16 +275,16 @@ Proxies `GET`, `POST`, `PUT`, `PATCH`, or `DELETE` requests strictly to allowlis
    - `RequestLoggingMiddleware` never logs request headers (`Authorization`, `Cookie`, `X-API-Key`), query parameters, or bodies.
    - `RecoveryMiddleware` logs full stack traces only to `stderr` and returns a generic `{"error":"internal server error"}` HTTP 500 payload to clients.
 3. **PostgreSQL Read-Only Defense-in-Depth (`query_postgres`)**
-   - **Layer 1 — Lexical SQL Validator**: Strips `--` line comments and nested `/* ... */` block comments while respecting `'...'`, `E'...'`, `$$...$$` dollar-quoted literals, and `"..."` identifiers; rejects multi-statement semicolon chaining; allows only `SELECT`, `WITH ... SELECT`, or `EXPLAIN`; blocks write/DDL/DCL keywords (`INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `CREATE`, `TRUNCATE`, `GRANT`, `REVOKE`, `COPY`, `CALL`, `DO`, `MERGE`, `INTO`) anywhere in the statement, including writable CTEs.
+   - **Layer 1 — Lexical SQL Validator**: Strips `--` line comments and nested `/* ... */` block comments while respecting `'...'`, `E'...'`, `$$...$$` / `$tag$...$tag$` dollar-quoted literals (aligned with PostgreSQL's lexer), and `"..."` identifiers; rejects NUL bytes, Unicode-escaped identifiers (`U&"..."`), multi-statement semicolon chaining, row-locking clauses (`FOR SHARE`/`FOR KEY SHARE`), and dangerous server/admin/dynamic-SQL functions (`pg_read_file`, `lo_*`, `dblink*`, `pg_terminate_backend`, `query_to_xml*`, `set_config`, advisory locks); allows only `SELECT`, `WITH ... SELECT`, or `EXPLAIN SELECT/WITH`; blocks write/DDL/DCL keywords (`INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `CREATE`, `TRUNCATE`, `GRANT`, `REVOKE`, `COPY`, `CALL`, `DO`, `MERGE`, `INTO`) anywhere in the statement, including writable CTEs.
    - **Layer 2 — Read-Only Transaction**: Executes every query inside `sql.TxOptions{ReadOnly: true}` and rolls back on completion.
-   - **Layer 3 — Resource Caps**: Enforces `context.WithTimeout` (`MCP_PG_QUERY_TIMEOUT`) and caps scanned rows (`MCP_PG_MAX_ROWS`).
+   - **Layer 3 — Resource Caps**: Enforces `context.WithTimeout` (`MCP_PG_QUERY_TIMEOUT`), SQL length cap (`64 KiB`), and scanned row cap (`MCP_PG_MAX_ROWS`).
    - **Layer 4 — Database Role Isolation**: The included `examples/init.sql` provisions a dedicated `mcp_readonly` role with `SELECT`-only privileges.
 4. **Anti-SSRF Protection (`call_rest_api`)**
-   - Accepts only `http` and `https` schemes without URL userinfo and strictly enforces `MCP_ALLOWED_HOSTS` (and forbids `Host` header overrides).
+   - Accepts only `http` and `https` schemes without URL userinfo and strictly enforces `MCP_ALLOWED_HOSTS` (and forbids `Host`, `Content-Length`, `Transfer-Encoding`, and malformed header overrides).
    - Disables environment HTTP proxies (`Proxy: nil`) so proxy settings cannot bypass SSRF checks.
-   - Custom `DialContext` resolves DNS, rejects loopback, RFC1918 private, link-local (`169.254.0.0/16` cloud metadata), CGNAT (`100.64.0.0/10`), NAT64 (`64:ff9b::/96`), IPv4-mapped private IPv6, multicast, unspecified, and reserved ranges, and dials the validated IP directly to mitigate DNS rebinding.
-   - Re-validates every HTTP redirect target against the scheme and host allowlist (capped at 10 redirects).
-   - Caps response reads via `io.LimitReader` (`MCP_HTTP_MAX_BODY_BYTES`) to prevent OOM and retries `GET` requests at most once on transient network errors or `502`/`503`/`504`.
+   - Custom `DialContext` resolves DNS, rejects loopback, RFC1918 private, link-local (`169.254.0.0/16` cloud metadata), CGNAT (`100.64.0.0/10`), NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), 6to4 (`2002::/16`), Teredo (`2001::/23`), IPv4-mapped/translated IPv6, zoned IPv6, multicast, unspecified, documentation/benchmarking, and reserved ranges, and dials the validated IP directly to mitigate DNS rebinding.
+   - Re-validates every HTTP redirect target against the scheme and host allowlist (capped at 10 redirects), blocks `https` → `http` downgrades, and strips sensitive headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `X-API-Key`, etc.) across origin changes.
+   - Caps response reads via `io.LimitReader` (`MCP_HTTP_MAX_BODY_BYTES`, up to 10 MiB) to prevent OOM and retries `GET` requests at most once on transient network errors or `502`/`503`/`504`.
 5. **Hardened Container Runtime**
    - Multi-stage `Dockerfile` builds a static `CGO_ENABLED=0` binary (`-trimpath -ldflags="-s -w"`) and runs it on `alpine:3.21` under a dedicated non-root user (`10001:10001`).
    - `docker-compose.yml` further applies `read_only: true`, `cap_drop: [ALL]`, and `no-new-privileges:true`, binding the demo port to `127.0.0.1`.

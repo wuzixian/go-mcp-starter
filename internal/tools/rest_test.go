@@ -1,8 +1,11 @@
 package tools_test
 
 import (
+	"bytes"
 	"context"
 	"io"
+	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -51,7 +54,20 @@ func TestIsBlockedIP(t *testing.T) {
 		{"100.64.0.1", true},
 		{"224.0.0.1", true},
 		{"240.0.0.1", true},
+		{"192.0.2.1", true},
+		{"198.18.0.1", true},
+		{"198.51.100.1", true},
+		{"203.0.113.1", true},
 		{"64:ff9b::1", true},
+		{"64:ff9b:1::1", true},
+		{"2002:7f00:1::", true},
+		{"2001::1", true},
+		{"2001:db8::1", true},
+		{"fec0::1", true},
+		{"::ffff:0:127.0.0.1", true},
+		// Zoned IPv6 must always be blocked
+		{"fe80::1%en0", true},
+		{"2606:2800:220:1:248:1893:25c8:1946%eth0", true},
 		// IPv4-mapped IPv6 bypass attempts
 		{"::ffff:127.0.0.1", true},
 		{"::ffff:10.0.0.1", true},
@@ -63,6 +79,7 @@ func TestIsBlockedIP(t *testing.T) {
 		{"172.15.255.255", false},
 		{"172.32.0.1", false},
 		{"2606:2800:220:1:248:1893:25c8:1946", false},
+		{"2001:4860:4860::8888", false},
 		{"::ffff:93.184.216.34", false},
 	}
 
@@ -182,6 +199,33 @@ func TestRestToolAllowlistAllowAndDeny(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "Host") {
 			t.Fatalf("expected Host header error, got: %v", err)
 		}
+
+		for _, tc := range []struct {
+			name    string
+			headers map[string]string
+			wantSub string
+		}{
+			{"Content-Length override", map[string]string{"Content-Length": "0"}, "Content-Length"},
+			{"Transfer-Encoding override", map[string]string{"Transfer-Encoding": "chunked"}, "Transfer-Encoding"},
+			{"CRLF in header value", map[string]string{"X-Test": "ok\r\nEvil: 1"}, "control characters"},
+			{"invalid header name", map[string]string{"Bad Header": "v"}, "invalid header name"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := restTool.Execute(context.Background(), tools.CallRESTAPIInput{
+					URL:     ts.URL,
+					Headers: tc.headers,
+				})
+				if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+					t.Fatalf("expected error containing %q, got: %v", tc.wantSub, err)
+				}
+			})
+		}
+
+		for _, badPortURL := range []string{"http://api.github.com:99999/x", "http://api.github.com:/x"} {
+			if _, err := restTool.Execute(context.Background(), tools.CallRESTAPIInput{URL: badPortURL}); err == nil {
+				t.Errorf("expected invalid port URL %q to be rejected", badPortURL)
+			}
+		}
 	})
 }
 
@@ -228,6 +272,47 @@ func TestRestToolSSRFBlocksPrivateAndLoopbackIPs(t *testing.T) {
 		}
 		if got := lookups.Load(); got != 1 {
 			t.Fatalf("DNS lookups = %d, want 1 (SSRF block must not be retried)", got)
+		}
+	})
+
+	t.Run("blocks mixed public+private DNS response and IPv4-mapped IPv6 DNS response", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			addrs []net.IPAddr
+		}{
+			{
+				name: "mixed public and link-local metadata",
+				addrs: []net.IPAddr{
+					{IP: net.ParseIP("93.184.216.34")},
+					{IP: net.ParseIP("169.254.169.254")},
+				},
+			},
+			{
+				name:  "IPv4-mapped IPv6 loopback",
+				addrs: []net.IPAddr{{IP: net.ParseIP("::ffff:127.0.0.1")}},
+			},
+			{
+				name:  "zoned IPv6 address",
+				addrs: []net.IPAddr{{IP: net.ParseIP("2606:2800:220:1:248:1893:25c8:1946"), Zone: "eth0"}},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				restTool := tools.NewRestTool(tools.RestConfig{
+					AllowedHosts: []string{"rebind.example.com"},
+					Timeout:      2 * time.Second,
+					LookupIPAddr: func(_ context.Context, _ string) ([]net.IPAddr, error) {
+						return tc.addrs, nil
+					},
+				})
+				defer restTool.Close()
+
+				_, err := restTool.Execute(context.Background(), tools.CallRESTAPIInput{
+					URL: "http://rebind.example.com/test",
+				})
+				if err == nil || !strings.Contains(err.Error(), "SSRF") {
+					t.Fatalf("expected SSRF block error, got: %v", err)
+				}
+			})
 		}
 	})
 }
@@ -291,6 +376,155 @@ func TestRestToolRedirectValidation(t *testing.T) {
 			t.Fatalf("unexpected output: %+v", out)
 		}
 	})
+}
+
+func TestRestToolCrossOriginRedirectStripsSensitiveHeaders(t *testing.T) {
+	var seenOnB http.Header
+	var seenOnBounceBack http.Header
+
+	var srvA, srvB *httptest.Server
+	srvB = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/bounce" {
+			http.Redirect(w, r, srvA.URL+"/bounced-final", http.StatusFound)
+			return
+		}
+		seenOnB = r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("from-b"))
+	}))
+	defer srvB.Close()
+
+	srvA = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/to-b":
+			http.Redirect(w, r, srvB.URL+"/target", http.StatusFound)
+		case "/to-b-bounce":
+			http.Redirect(w, r, srvB.URL+"/bounce", http.StatusFound)
+		case "/same-origin":
+			http.Redirect(w, r, srvA.URL+"/same-final", http.StatusFound)
+		case "/same-final":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(r.Header.Get("X-API-Key") + "|" + r.Header.Get("Authorization")))
+		case "/bounced-final":
+			seenOnBounceBack = r.Header.Clone()
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("bounced"))
+		}
+	}))
+	defer srvA.Close()
+
+	restTool := tools.NewRestTool(tools.RestConfig{
+		AllowedHosts:    []string{hostFromURL(t, srvA.URL), hostFromURL(t, srvB.URL)},
+		Timeout:         2 * time.Second,
+		AllowPrivateIPs: true,
+	})
+	defer restTool.Close()
+
+	secretHeaders := map[string]string{
+		"Authorization":       "Bearer top-secret",
+		"Cookie":              "sid=cookie-secret",
+		"X-API-Key":           "key-secret",
+		"X-Auth-Token":        "auth-secret",
+		"Proxy-Authorization": "Basic c2VjcmV0",
+		"X-Safe-Header":       "keep-me",
+	}
+
+	t.Run("strips sensitive headers on cross-origin redirect to another allowlisted host", func(t *testing.T) {
+		out, err := restTool.Execute(context.Background(), tools.CallRESTAPIInput{
+			URL:     srvA.URL + "/to-b",
+			Headers: secretHeaders,
+		})
+		if err != nil {
+			t.Fatalf("Execute failed: %v", err)
+		}
+		if out.Body != "from-b" {
+			t.Fatalf("Body = %q, want from-b", out.Body)
+		}
+		for _, hdr := range []string{"Authorization", "Cookie", "X-Api-Key", "X-Auth-Token", "Proxy-Authorization"} {
+			if got := seenOnB.Get(hdr); got != "" {
+				t.Errorf("cross-origin redirect leaked header %s=%q", hdr, got)
+			}
+		}
+		if got := seenOnB.Get("X-Safe-Header"); got != "keep-me" {
+			t.Errorf("X-Safe-Header = %q, want keep-me", got)
+		}
+	})
+
+	t.Run("keeps sensitive headers stripped even if host B bounces back to host A", func(t *testing.T) {
+		out, err := restTool.Execute(context.Background(), tools.CallRESTAPIInput{
+			URL:     srvA.URL + "/to-b-bounce",
+			Headers: secretHeaders,
+		})
+		if err != nil {
+			t.Fatalf("Execute failed: %v", err)
+		}
+		if out.Body != "bounced" {
+			t.Fatalf("Body = %q, want bounced", out.Body)
+		}
+		for _, hdr := range []string{"Authorization", "Cookie", "X-Api-Key", "X-Auth-Token"} {
+			if got := seenOnBounceBack.Get(hdr); got != "" {
+				t.Errorf("bounce redirect A->B->A leaked header %s=%q", hdr, got)
+			}
+		}
+	})
+
+	t.Run("preserves headers on same-origin redirect", func(t *testing.T) {
+		out, err := restTool.Execute(context.Background(), tools.CallRESTAPIInput{
+			URL:     srvA.URL + "/same-origin",
+			Headers: secretHeaders,
+		})
+		if err != nil {
+			t.Fatalf("Execute failed: %v", err)
+		}
+		if out.Body != "key-secret|Bearer top-secret" {
+			t.Fatalf("same-origin redirect body = %q, want preserved headers", out.Body)
+		}
+	})
+}
+
+func TestRestToolRetryLogsRedactQuerySecretsAndClampMaxBodyBytes(t *testing.T) {
+	var attempts atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if attempts.Add(1) == 1 {
+			if hj, ok := w.(http.Hijacker); ok {
+				conn, _, err := hj.Hijack()
+				if err == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer ts.Close()
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	restTool := tools.NewRestTool(tools.RestConfig{
+		AllowedHosts:    []string{hostFromURL(t, ts.URL)},
+		Timeout:         2 * time.Second,
+		MaxBodyBytes:    math.MaxInt64, // must clamp safely without int64 overflow
+		RetryBackoff:    10 * time.Millisecond,
+		Logger:          logger,
+		AllowPrivateIPs: true,
+	})
+	defer restTool.Close()
+
+	out, err := restTool.Execute(context.Background(), tools.CallRESTAPIInput{
+		Method: "GET",
+		URL:    ts.URL + "/data?api_key=super_secret_query_token",
+	})
+	if err != nil {
+		t.Fatalf("Execute failed: %v", err)
+	}
+	if out.Body != "ok" {
+		t.Fatalf("Body = %q, want ok", out.Body)
+	}
+	if strings.Contains(logBuf.String(), "super_secret_query_token") {
+		t.Fatalf("retry debug log leaked URL query secret: %s", logBuf.String())
+	}
 }
 
 func TestRestToolBodyTruncation(t *testing.T) {

@@ -138,3 +138,25 @@ func TestBearerAuthMiddleware(t *testing.T) {
 		})
 	}
 }
+
+func TestBearerAuthMiddlewareRejectsMultipleAuthorizationHeaders(t *testing.T) {
+	const token = "super-secret-token-123"
+	called := false
+	handler := transport.BearerAuthMiddleware(token, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		called = true
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	req := httptest.NewRequest(http.MethodPost, transport.MCPPath, nil)
+	req.Header.Add("Authorization", "Bearer "+token)
+	req.Header.Add("Authorization", "Bearer smuggled-second-header")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", rec.Code)
+	}
+	if called {
+		t.Fatal("next handler must not be called when multiple Authorization headers are present")
+	}
+}

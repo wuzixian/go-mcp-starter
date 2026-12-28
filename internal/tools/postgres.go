@@ -6,9 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -22,6 +22,7 @@ const (
 	DefaultPGMaxRows      = 100
 	MaxPGMaxRows          = 1000
 	DefaultPGQueryTimeout = 5 * time.Second
+	MaxSQLBytes           = 64 * 1024
 )
 
 // SQLTxBeginner abstracts *sql.DB so query_postgres can be tested without a live PostgreSQL instance.
@@ -186,8 +187,15 @@ func (p *PostgresTool) Execute(ctx context.Context, input QueryPostgresInput) (Q
 	if input.MaxRows < 0 {
 		return QueryPostgresOutput{}, fmt.Errorf("invalid max_rows %d: must be non-negative", input.MaxRows)
 	}
+	if err := ctx.Err(); err != nil {
+		return QueryPostgresOutput{}, fmt.Errorf("query canceled before execution: %w", err)
+	}
 
 	if err := ValidateReadOnlySQL(input.SQL); err != nil {
+		p.cfg.Logger.WarnContext(ctx, "rejected query_postgres SQL",
+			slog.String("tool", QueryPostgresToolName),
+			slog.String("reason", err.Error()),
+		)
 		return QueryPostgresOutput{}, fmt.Errorf("read-only SQL validation failed: %w", err)
 	}
 
@@ -211,6 +219,11 @@ func (p *PostgresTool) Execute(ctx context.Context, input QueryPostgresInput) (Q
 
 	rows, err := tx.QueryContext(queryCtx, strings.TrimSpace(input.SQL))
 	if err != nil {
+		p.cfg.Logger.WarnContext(ctx, "query_postgres execution failed",
+			slog.String("tool", QueryPostgresToolName),
+			slog.Int64("duration_ms", time.Since(start).Milliseconds()),
+			slog.Any("error", err),
+		)
 		return QueryPostgresOutput{}, fmt.Errorf("execute query: %w", err)
 	}
 	defer func() {
@@ -287,8 +300,28 @@ func normalizeSQLValue(v any) any {
 		return cp
 	case time.Time:
 		return val.UTC().Format(time.RFC3339Nano)
+	case float64:
+		return normalizeSQLFloat(val)
+	case float32:
+		if math.IsNaN(float64(val)) || math.IsInf(float64(val), 0) {
+			return normalizeSQLFloat(float64(val))
+		}
+		return val
 	default:
 		return val
+	}
+}
+
+func normalizeSQLFloat(v float64) any {
+	switch {
+	case math.IsNaN(v):
+		return "NaN"
+	case math.IsInf(v, 1):
+		return "Infinity"
+	case math.IsInf(v, -1):
+		return "-Infinity"
+	default:
+		return v
 	}
 }
 
@@ -326,7 +359,10 @@ type sqlTokenKind int
 
 const (
 	sqlTokWord sqlTokenKind = iota
+	sqlTokQuotedIdent
 	sqlTokSemicolon
+	sqlTokLParen
+	sqlTokRParen
 	sqlTokOther
 )
 
@@ -352,11 +388,93 @@ var forbiddenSQLKeywords = map[string]struct{}{
 	"INTO":     {},
 }
 
+// forbiddenSQLFunctions blocks PostgreSQL server-filesystem, large-object, admin,
+// advisory-lock, dblink, and dynamic-SQL-execution functions even inside SELECT.
+var forbiddenSQLFunctions = map[string]struct{}{
+	// Server filesystem access
+	"PG_READ_FILE":            {},
+	"PG_READ_BINARY_FILE":     {},
+	"PG_STAT_FILE":            {},
+	"PG_LS_DIR":               {},
+	"PG_LS_LOGDIR":            {},
+	"PG_LS_WALDIR":            {},
+	"PG_LS_ARCHIVE_STATUSDIR": {},
+	"PG_LS_TMPDIR":            {},
+	"PG_LS_LOGICALSNAPDIR":    {},
+	"PG_LS_LOGICALMAPDIR":     {},
+	"PG_LS_REPLSLOTDIR":       {},
+	"PG_FILE_WRITE":           {},
+	"PG_FILE_RENAME":          {},
+	"PG_FILE_UNLINK":          {},
+	"PG_FILE_SYNC":            {},
+	// Large objects
+	"LO_IMPORT":     {},
+	"LO_EXPORT":     {},
+	"LO_FROM_BYTEA": {},
+	"LO_PUT":        {},
+	"LO_UNLINK":     {},
+	"LO_CREATE":     {},
+	"LO_OPEN":       {},
+	"LO_WRITE":      {},
+	"LO_TRUNCATE":   {},
+	"LO_TRUNCATE64": {},
+	"LOREAD":        {},
+	"LOWRITE":       {},
+	// Admin, session mutation, and backend control
+	"PG_TERMINATE_BACKEND":                   {},
+	"PG_CANCEL_BACKEND":                      {},
+	"PG_RELOAD_CONF":                         {},
+	"PG_ROTATE_LOGFILE":                      {},
+	"PG_SWITCH_WAL":                          {},
+	"PG_CREATE_RESTORE_POINT":                {},
+	"PG_START_BACKUP":                        {},
+	"PG_STOP_BACKUP":                         {},
+	"PG_BACKUP_START":                        {},
+	"PG_BACKUP_STOP":                         {},
+	"PG_PROMOTE":                             {},
+	"PG_LOG_BACKEND_MEMORY_CONTEXTS":         {},
+	"PG_STAT_RESET":                          {},
+	"PG_STAT_RESET_SHARED":                   {},
+	"PG_STAT_RESET_SINGLE_TABLE_COUNTERS":    {},
+	"PG_STAT_RESET_SINGLE_FUNCTION_COUNTERS": {},
+	"PG_STAT_STATEMENTS_RESET":               {},
+	"SET_CONFIG":                             {},
+	// Advisory locks
+	"PG_ADVISORY_LOCK":                 {},
+	"PG_ADVISORY_LOCK_SHARED":          {},
+	"PG_ADVISORY_XACT_LOCK":            {},
+	"PG_ADVISORY_XACT_LOCK_SHARED":     {},
+	"PG_TRY_ADVISORY_LOCK":             {},
+	"PG_TRY_ADVISORY_LOCK_SHARED":      {},
+	"PG_TRY_ADVISORY_XACT_LOCK":        {},
+	"PG_TRY_ADVISORY_XACT_LOCK_SHARED": {},
+	// Remote execution / SSRF via dblink
+	"DBLINK":            {},
+	"DBLINK_EXEC":       {},
+	"DBLINK_CONNECT":    {},
+	"DBLINK_CONNECT_U":  {},
+	"DBLINK_SEND_QUERY": {},
+	"DBLINK_OPEN":       {},
+	"DBLINK_FETCH":      {},
+	"DBLINK_DISCONNECT": {},
+	// Dynamic SQL execution inside string literals
+	"QUERY_TO_XML":               {},
+	"QUERY_TO_XMLSCHEMA":         {},
+	"QUERY_TO_XML_AND_XMLSCHEMA": {},
+}
+
 // ValidateReadOnlySQL verifies that rawSQL is a single read-only PostgreSQL statement
-// (SELECT, WITH ... SELECT, or EXPLAIN) without comments hiding disallowed commands,
-// without multi-statement semicolon chaining, and without any write/DDL/DCL keywords
-// anywhere in the statement (including inside CTEs).
+// (SELECT, WITH ... SELECT, or EXPLAIN SELECT/WITH) without comments hiding disallowed
+// commands, without multi-statement semicolon chaining, without write/DDL/DCL keywords
+// or row-locking clauses, and without dangerous server/admin/dynamic-SQL functions.
 func ValidateReadOnlySQL(rawSQL string) error {
+	if len(rawSQL) > MaxSQLBytes {
+		return fmt.Errorf("SQL query exceeds maximum allowed length of %d bytes", MaxSQLBytes)
+	}
+	if strings.ContainsRune(rawSQL, 0) {
+		return errors.New("SQL query must not contain NUL bytes")
+	}
+
 	tokens, err := tokenizeSQL(rawSQL)
 	if err != nil {
 		return err
@@ -386,12 +504,23 @@ func ValidateReadOnlySQL(rawSQL string) error {
 	}
 
 	hasSelect := first.text == "SELECT"
-	for _, tok := range tokens {
+	for i, tok := range tokens {
+		// Check dangerous function calls across both unquoted and double-quoted identifiers.
+		if (tok.kind == sqlTokWord || tok.kind == sqlTokQuotedIdent) &&
+			i+1 < len(tokens) && tokens[i+1].kind == sqlTokLParen {
+			if _, blocked := forbiddenSQLFunctions[tok.text]; blocked {
+				return fmt.Errorf("forbidden function %q is not allowed", strings.ToLower(tok.text))
+			}
+		}
+
 		if tok.kind != sqlTokWord {
 			continue
 		}
 		if _, forbidden := forbiddenSQLKeywords[tok.text]; forbidden {
 			return fmt.Errorf("forbidden write/DDL keyword %q is not allowed", tok.text)
+		}
+		if tok.text == "FOR" && isRowLockingClause(tokens, i) {
+			return errors.New("row-locking FOR SHARE/KEY SHARE clauses are not allowed")
 		}
 		if tok.text == "SELECT" {
 			hasSelect = true
@@ -401,25 +530,75 @@ func ValidateReadOnlySQL(rawSQL string) error {
 	if first.text == "WITH" && !hasSelect {
 		return errors.New("WITH query must contain a SELECT statement")
 	}
-	if first.text == "EXPLAIN" && !hasSelect {
-		return errors.New("EXPLAIN query must target a SELECT statement")
+	if first.text == "EXPLAIN" {
+		if !hasSelect {
+			return errors.New("EXPLAIN query must target a SELECT statement")
+		}
+		if err := validateExplainTarget(tokens); err != nil {
+			return err
+		}
 	}
 
 	return nil
 }
 
+func isRowLockingClause(tokens []sqlToken, forIdx int) bool {
+	if forIdx+1 >= len(tokens) || tokens[forIdx+1].kind != sqlTokWord {
+		return false
+	}
+	if tokens[forIdx+1].text == "SHARE" {
+		return true
+	}
+	return tokens[forIdx+1].text == "KEY" &&
+		forIdx+2 < len(tokens) &&
+		tokens[forIdx+2].kind == sqlTokWord &&
+		tokens[forIdx+2].text == "SHARE"
+}
+
+// validateExplainTarget ensures the statement immediately following EXPLAIN options
+// starts with SELECT or WITH (blocking EXPLAIN EXECUTE / DECLARE etc.).
+func validateExplainTarget(tokens []sqlToken) error {
+	i := 1
+	if i < len(tokens) && tokens[i].kind == sqlTokLParen {
+		depth := 1
+		i++
+		for i < len(tokens) && depth > 0 {
+			switch tokens[i].kind {
+			case sqlTokLParen:
+				depth++
+			case sqlTokRParen:
+				depth--
+			}
+			i++
+		}
+		if depth != 0 {
+			return errors.New("unterminated EXPLAIN option list")
+		}
+	} else {
+		for i < len(tokens) && tokens[i].kind == sqlTokWord &&
+			(tokens[i].text == "ANALYZE" || tokens[i].text == "ANALYSE" || tokens[i].text == "VERBOSE") {
+			i++
+		}
+	}
+
+	if i >= len(tokens) || tokens[i].kind != sqlTokWord ||
+		(tokens[i].text != "SELECT" && tokens[i].text != "WITH") {
+		return errors.New("EXPLAIN query must target a SELECT or WITH statement")
+	}
+	return nil
+}
+
 // tokenizeSQL strips SQL comments (line comments and nested block comments) and
-// produces tokens while safely skipping string literals, PostgreSQL dollar-quoted
-// strings, and double-quoted identifiers.
+// produces tokens aligned with PostgreSQL's lexer rules for whitespace, identifiers,
+// string literals, dollar-quoted strings, and double-quoted identifiers.
 func tokenizeSQL(s string) ([]sqlToken, error) {
 	var tokens []sqlToken
 	n := len(s)
 	i := 0
 
 	for i < n {
-		r, size := utf8.DecodeRuneInString(s[i:])
-		if unicode.IsSpace(r) {
-			i += size
+		if isASCIIWhitespace(s[i]) {
+			i++
 			continue
 		}
 
@@ -455,6 +634,11 @@ func tokenizeSQL(s string) ([]sqlToken, error) {
 			continue
 		}
 
+		// Reject Unicode-escaped identifiers (U&"...") to prevent function-blocklist evasion.
+		if (s[i] == 'U' || s[i] == 'u') && i+2 < n && s[i+1] == '&' && s[i+2] == '"' {
+			return nil, errors.New("unicode-escaped identifiers are not allowed")
+		}
+
 		// PostgreSQL escape string literal: E'...' or e'...'
 		if (s[i] == 'E' || s[i] == 'e') && i+1 < n && s[i+1] == '\'' {
 			nextIdx, err := consumeSingleQuotedString(s, i+1, true)
@@ -479,11 +663,13 @@ func tokenizeSQL(s string) ([]sqlToken, error) {
 
 		// Double-quoted identifier: "..."
 		if s[i] == '"' {
+			var ident strings.Builder
 			i++
 			closed := false
 			for i < n {
 				if s[i] == '"' {
 					if i+1 < n && s[i+1] == '"' {
+						ident.WriteByte('"')
 						i += 2
 						continue
 					}
@@ -491,12 +677,16 @@ func tokenizeSQL(s string) ([]sqlToken, error) {
 					closed = true
 					break
 				}
+				ident.WriteByte(s[i])
 				i++
 			}
 			if !closed {
 				return nil, errors.New("unterminated quoted identifier")
 			}
-			tokens = append(tokens, sqlToken{kind: sqlTokOther})
+			tokens = append(tokens, sqlToken{
+				kind: sqlTokQuotedIdent,
+				text: strings.ToUpper(ident.String()),
+			})
 			continue
 		}
 
@@ -513,14 +703,24 @@ func tokenizeSQL(s string) ([]sqlToken, error) {
 			}
 		}
 
-		// Semicolon delimiter
+		// Delimiters tracked for multi-statement, EXPLAIN, and function-call checks
 		if s[i] == ';' {
 			tokens = append(tokens, sqlToken{kind: sqlTokSemicolon, text: ";"})
 			i++
 			continue
 		}
+		if s[i] == '(' {
+			tokens = append(tokens, sqlToken{kind: sqlTokLParen, text: "("})
+			i++
+			continue
+		}
+		if s[i] == ')' {
+			tokens = append(tokens, sqlToken{kind: sqlTokRParen, text: ")"})
+			i++
+			continue
+		}
 
-		// Unquoted keyword or identifier
+		// Unquoted keyword or identifier (matches PostgreSQL ident_start/ident_cont)
 		if isSQLIdentStart(s[i]) {
 			start := i
 			i++
@@ -534,12 +734,22 @@ func tokenizeSQL(s string) ([]sqlToken, error) {
 			continue
 		}
 
-		// Any other character (digits, operators, parentheses, commas, etc.)
+		// Any other character (digits, operators, commas, etc.)
+		_, size := utf8.DecodeRuneInString(s[i:])
 		tokens = append(tokens, sqlToken{kind: sqlTokOther})
 		i += size
 	}
 
 	return tokens, nil
+}
+
+func isASCIIWhitespace(b byte) bool {
+	switch b {
+	case ' ', '\t', '\n', '\r', '\f', '\v':
+		return true
+	default:
+		return false
+	}
 }
 
 func consumeSingleQuotedString(s string, quotePos int, allowBackslashEscape bool) (int, error) {
@@ -586,8 +796,9 @@ func matchDollarTag(s string, start int) (tag string, end int, ok bool) {
 	return "", 0, false
 }
 
+// isSQLIdentStart matches PostgreSQL scan.l ident_start/dolq_start ([A-Za-z_\200-\377]).
 func isSQLIdentStart(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b >= 0x80
 }
 
 func isSQLIdentPart(b byte) bool {

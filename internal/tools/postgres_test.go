@@ -1,11 +1,15 @@
 package tools_test
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
+	"math"
 	"strings"
 	"sync"
 	"testing"
@@ -134,6 +138,18 @@ func TestValidateReadOnlySQLValidQueries(t *testing.T) {
 		{
 			name: "double-quoted identifier and compound column names",
 			sql:  `SELECT "delete", "update", created_at, updated_at, deleted_at FROM audit_log`,
+		},
+		{
+			name: "explain analyze and verbose select",
+			sql:  "EXPLAIN ANALYZE VERBOSE SELECT id FROM users",
+		},
+		{
+			name: "blocked function name used as column or string literal not function call",
+			sql:  "SELECT pg_read_file, 'pg_read_file()' AS doc FROM audit_log",
+		},
+		{
+			name: "positional parameter dollar syntax",
+			sql:  "SELECT id FROM users WHERE id = $1",
 		},
 	}
 
@@ -321,6 +337,96 @@ func TestValidateReadOnlySQLRejectedQueries(t *testing.T) {
 			name:    "WITH without SELECT",
 			sql:     "WITH x AS (VALUES (1)) TABLE x",
 			wantSub: "WITH query must contain a SELECT",
+		},
+		{
+			name:    "non-ASCII dollar-quote tag lexer differential injection",
+			sql:     "SELECT $é$'$é$; DELETE FROM users --'",
+			wantSub: "multiple SQL statements",
+		},
+		{
+			name:    "non-ASCII greek dollar-quote tag injection",
+			sql:     "SELECT $α$'$α$; DROP TABLE users --'",
+			wantSub: "multiple SQL statements",
+		},
+		{
+			name:    "forbidden pg_read_file function",
+			sql:     "SELECT pg_read_file('/etc/passwd')",
+			wantSub: "pg_read_file",
+		},
+		{
+			name:    "forbidden pg_read_file with double-quoted identifier",
+			sql:     `SELECT "pg_read_file"('/etc/passwd')`,
+			wantSub: "pg_read_file",
+		},
+		{
+			name:    "forbidden pg_read_file schema-qualified with comment before paren",
+			sql:     "SELECT pg_catalog.pg_read_file /* bypass */ ('/etc/passwd')",
+			wantSub: "pg_read_file",
+		},
+		{
+			name:    "unicode-escaped identifier evasion",
+			sql:     `SELECT U&"pg_read\005ffile"('/etc/passwd')`,
+			wantSub: "unicode-escaped identifiers",
+		},
+		{
+			name:    "forbidden dblink_exec function",
+			sql:     "SELECT dblink_exec('host=127.0.0.1', 'DROP TABLE users')",
+			wantSub: "dblink_exec",
+		},
+		{
+			name:    "forbidden lo_import function",
+			sql:     "SELECT lo_import('/etc/passwd')",
+			wantSub: "lo_import",
+		},
+		{
+			name:    "forbidden pg_terminate_backend function",
+			sql:     "SELECT pg_terminate_backend(12345)",
+			wantSub: "pg_terminate_backend",
+		},
+		{
+			name:    "forbidden query_to_xml dynamic SQL bypass",
+			sql:     "SELECT query_to_xml('SELECT pg_read_file(''/etc/passwd'')', false, true, '')",
+			wantSub: "query_to_xml",
+		},
+		{
+			name:    "forbidden set_config function",
+			sql:     "SELECT set_config('log_statement', 'none', false)",
+			wantSub: "set_config",
+		},
+		{
+			name:    "forbidden advisory lock function",
+			sql:     "SELECT pg_advisory_lock(1)",
+			wantSub: "pg_advisory_lock",
+		},
+		{
+			name:    "EXPLAIN EXECUTE with SELECT argument",
+			sql:     "EXPLAIN EXECUTE dangerous_stmt((SELECT 1))",
+			wantSub: "EXPLAIN query must target a SELECT or WITH",
+		},
+		{
+			name:    "EXPLAIN DECLARE cursor",
+			sql:     "EXPLAIN DECLARE c CURSOR FOR SELECT 1",
+			wantSub: "EXPLAIN query must target a SELECT or WITH",
+		},
+		{
+			name:    "SELECT FOR SHARE row locking",
+			sql:     "SELECT * FROM users FOR SHARE",
+			wantSub: "FOR SHARE",
+		},
+		{
+			name:    "SELECT FOR KEY SHARE row locking",
+			sql:     "SELECT * FROM users FOR KEY SHARE",
+			wantSub: "FOR SHARE",
+		},
+		{
+			name:    "NUL byte in SQL",
+			sql:     "SELECT 1\x00",
+			wantSub: "NUL bytes",
+		},
+		{
+			name:    "SQL exceeding MaxSQLBytes",
+			sql:     "SELECT '" + strings.Repeat("a", tools.MaxSQLBytes) + "'",
+			wantSub: "maximum allowed length",
 		},
 	}
 
@@ -597,4 +703,80 @@ func TestNewSQLDBAdapterPassesReadOnlyTxOption(t *testing.T) {
 	if !gotReadOnly {
 		t.Fatal("expected SQLDBAdapter to forward TxOptions{ReadOnly: true} to database/sql driver")
 	}
+}
+
+func TestPostgresToolNormalizesSpecialFloatsAndRespectsPreCanceledCtx(t *testing.T) {
+	t.Run("normalizes NaN and Inf floats to JSON-safe strings", func(t *testing.T) {
+		rows := &mockSQLRows{
+			cols: []string{"nan64", "posinf64", "neginf64", "nan32"},
+			data: [][]any{
+				{math.NaN(), math.Inf(1), math.Inf(-1), float32(math.NaN())},
+			},
+		}
+		pgTool := tools.NewPostgresTool(tools.PostgresConfig{
+			DB: &mockSQLDB{
+				beginFn: func(_ context.Context, _ *sql.TxOptions) (tools.SQLReadOnlyTx, error) {
+					return &mockSQLTx{
+						queryFn: func(_ context.Context, _ string, _ ...any) (tools.SQLRows, error) {
+							return rows, nil
+						},
+					}, nil
+				},
+			},
+		})
+
+		out, err := pgTool.Execute(context.Background(), tools.QueryPostgresInput{
+			SQL: "SELECT 'NaN'::float8, 'Infinity'::float8, '-Infinity'::float8, 'NaN'::float4",
+		})
+		if err != nil {
+			t.Fatalf("Execute failed: %v", err)
+		}
+		if _, err := json.Marshal(out); err != nil {
+			t.Fatalf("output failed JSON marshaling: %v", err)
+		}
+		row := out.Rows[0]
+		if row["nan64"] != "NaN" || row["posinf64"] != "Infinity" || row["neginf64"] != "-Infinity" || row["nan32"] != "NaN" {
+			t.Fatalf("unexpected normalized float values: %#v", row)
+		}
+	})
+
+	t.Run("skips BeginTx when caller context is already canceled", func(t *testing.T) {
+		db := &mockSQLDB{
+			beginFn: func(_ context.Context, _ *sql.TxOptions) (tools.SQLReadOnlyTx, error) {
+				t.Fatal("BeginTx must not be called when ctx is already canceled")
+				return nil, nil
+			},
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		pgTool := tools.NewPostgresTool(tools.PostgresConfig{DB: db})
+		_, err := pgTool.Execute(ctx, tools.QueryPostgresInput{SQL: "SELECT 1"})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got: %v", err)
+		}
+	})
+
+	t.Run("logs warning on SQL rejection without leaking raw SQL", func(t *testing.T) {
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+		pgTool := tools.NewPostgresTool(tools.PostgresConfig{
+			DB:     &mockSQLDB{},
+			Logger: logger,
+		})
+
+		_, err := pgTool.Execute(context.Background(), tools.QueryPostgresInput{
+			SQL: "DELETE FROM secrets WHERE api_key = 'never_log_this_literal'",
+		})
+		if err == nil {
+			t.Fatal("expected SQL validation error")
+		}
+		rawLog := buf.String()
+		if !strings.Contains(rawLog, `"level":"WARN"`) {
+			t.Fatalf("expected WARN log entry, got: %s", rawLog)
+		}
+		if strings.Contains(rawLog, "never_log_this_literal") {
+			t.Fatalf("rejection log leaked raw SQL literal: %s", rawLog)
+		}
+	})
 }

@@ -140,8 +140,20 @@ func ServeHTTP(ctx context.Context, mcpServer *mcp.Server, opts HTTPOptions) err
 // ServeHTTPOnListener serves MCP over Streamable HTTP on an existing net.Listener
 // until ctx is canceled, then shuts down gracefully.
 func ServeHTTPOnListener(ctx context.Context, ln net.Listener, mcpServer *mcp.Server, opts HTTPOptions) error {
+	if ln == nil {
+		return errors.New("listener must not be nil")
+	}
+
 	cfg := opts.withDefaults()
 	httpSrv := NewHTTPServer(mcpServer, cfg)
+
+	// Keep request contexts alive during graceful shutdown, then cancel them
+	// if shutdown times out so lingering SSE streams exit promptly.
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+	defer baseCancel()
+	httpSrv.BaseContext = func(net.Listener) context.Context {
+		return baseCtx
+	}
 
 	cfg.Logger.Info("starting MCP HTTP server",
 		slog.String("service", cfg.ServiceName),
@@ -174,6 +186,10 @@ func ServeHTTPOnListener(ctx context.Context, ln net.Listener, mcpServer *mcp.Se
 		defer cancel()
 
 		shutdownErr := httpSrv.Shutdown(shutdownCtx)
+		if shutdownErr != nil {
+			baseCancel()
+			_ = httpSrv.Close()
+		}
 		serveErr := <-serveErrCh
 		if shutdownErr != nil {
 			return fmt.Errorf("graceful HTTP shutdown failed: %w", shutdownErr)

@@ -30,6 +30,11 @@ func (w *statusResponseWriter) WriteHeader(statusCode int) {
 	if w.wroteHeader {
 		return
 	}
+	// Forward 1xx informational headers without sealing the final status code.
+	if statusCode >= 100 && statusCode <= 199 && statusCode != http.StatusSwitchingProtocols {
+		w.ResponseWriter.WriteHeader(statusCode)
+		return
+	}
 	w.status = statusCode
 	w.wroteHeader = true
 	w.ResponseWriter.WriteHeader(statusCode)
@@ -42,12 +47,14 @@ func (w *statusResponseWriter) Write(p []byte) (int, error) {
 	return w.ResponseWriter.Write(p)
 }
 
-// Flush forwards flushes to the underlying ResponseWriter when it supports
-// http.Flusher (required for SSE / Streamable HTTP streaming).
+// Flush forwards flushes to the underlying ResponseWriter (including through
+// nested Unwrap chains) and marks headers as sent because net/http commits
+// 200 OK on flush.
 func (w *statusResponseWriter) Flush() {
-	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
-		flusher.Flush()
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
 	}
+	_ = http.NewResponseController(w.ResponseWriter).Flush()
 }
 
 // Unwrap exposes the underlying http.ResponseWriter to http.ResponseController.
@@ -83,13 +90,15 @@ func RecoveryMiddleware(logger *slog.Logger, next http.Handler) http.Handler {
 
 			logger.ErrorContext(r.Context(), "panic recovered in HTTP handler",
 				slog.String("method", r.Method),
-				slog.String("path", r.URL.Path),
+				slog.String("path", requestPath(r)),
 				slog.String("remote_addr", r.RemoteAddr),
 				slog.String("panic", fmt.Sprint(rec)),
 				slog.String("stack", string(debug.Stack())),
 			)
 
 			if !srw.wroteHeader {
+				srw.Header().Del("Content-Length")
+				srw.Header().Del("Content-Encoding")
 				srw.Header().Set("Content-Type", "application/json; charset=utf-8")
 				srw.WriteHeader(http.StatusInternalServerError)
 				_, _ = srw.Write([]byte(internalServerErrorJSON))
@@ -119,10 +128,17 @@ func RequestLoggingMiddleware(logger *slog.Logger, next http.Handler) http.Handl
 
 		logger.InfoContext(r.Context(), "http request",
 			slog.String("method", r.Method),
-			slog.String("path", r.URL.Path),
+			slog.String("path", requestPath(r)),
 			slog.Int("status", srw.status),
 			slog.Int64("duration_ms", time.Since(start).Milliseconds()),
 			slog.String("remote_addr", r.RemoteAddr),
 		)
 	})
+}
+
+func requestPath(r *http.Request) string {
+	if r == nil || r.URL == nil {
+		return ""
+	}
+	return r.URL.Path
 }

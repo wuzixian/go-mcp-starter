@@ -86,6 +86,7 @@ func run() int {
 		Postgres: pgCfg,
 		RestAPI:  restCfg,
 	})
+	defer srv.Close()
 
 	switch cfg.Transport {
 	case config.TransportStdio:

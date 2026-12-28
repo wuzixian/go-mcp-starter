@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"flag"
+	"log/slog"
 	"reflect"
 	"strings"
 	"testing"
@@ -301,6 +302,26 @@ func TestLoadValidationErrors(t *testing.T) {
 			wantSub: "invalid allowed-hosts",
 		},
 		{
+			name:    "allowed-hosts with wildcard rejected",
+			args:    []string{"--allowed-hosts", "*.github.com"},
+			wantSub: "invalid allowed-hosts",
+		},
+		{
+			name:    "allowed-hosts with unbalanced bracket rejected",
+			args:    []string{"--allowed-hosts", "[::1"},
+			wantSub: "invalid allowed-hosts",
+		},
+		{
+			name:    "allowed-hosts with bracketed hostname rejected",
+			args:    []string{"--allowed-hosts", "[api.github.com]"},
+			wantSub: "invalid allowed-hosts",
+		},
+		{
+			name:    "allowed-hosts with ipv6 zone rejected",
+			args:    []string{"--allowed-hosts", "[fe80::1%eth0]:8080"},
+			wantSub: "invalid allowed-hosts",
+		},
+		{
 			name:    "http-timeout negative",
 			args:    []string{"--http-timeout", "-1s"},
 			wantSub: "invalid http-timeout",
@@ -313,6 +334,11 @@ func TestLoadValidationErrors(t *testing.T) {
 		{
 			name:    "http-max-body-bytes zero",
 			args:    []string{"--http-max-body-bytes", "0"},
+			wantSub: "invalid http-max-body-bytes",
+		},
+		{
+			name:    "http-max-body-bytes exceeds cap",
+			args:    []string{"--http-max-body-bytes", "10485761"},
 			wantSub: "invalid http-max-body-bytes",
 		},
 		{
@@ -361,5 +387,30 @@ func TestLoadHelpWritesToProvidedOutput(t *testing.T) {
 		if !strings.Contains(usage, flagName) {
 			t.Errorf("usage output missing flag %q:\n%s", flagName, usage)
 		}
+	}
+}
+
+func TestConfigLogValueRedactsSecrets(t *testing.T) {
+	cfg, err := config.Load(nil, envMap(map[string]string{
+		config.EnvAuthToken:    "secret-bearer-token-value",
+		config.EnvPostgresDSN:  "postgres://admin:supersecretpass@db.local:5432/app",
+		config.EnvAllowedHosts: "[2001:4860:4860::8888],[2001:4860:4860::8888]:443",
+	}), nil)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, nil))
+	logger.Info("loaded config", slog.Any("config", cfg))
+
+	out := buf.String()
+	for _, secret := range []string{"secret-bearer-token-value", "supersecretpass", "postgres://"} {
+		if strings.Contains(out, secret) {
+			t.Fatalf("Config LogValue leaked %q: %s", secret, out)
+		}
+	}
+	if !strings.Contains(out, "[REDACTED]") {
+		t.Fatalf("expected [REDACTED] markers in config log, got: %s", out)
 	}
 }

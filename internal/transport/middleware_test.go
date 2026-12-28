@@ -392,3 +392,88 @@ func TestNewHTTPHandlerLogsRequestsWithoutLeakingAuthToken(t *testing.T) {
 		t.Errorf("unexpected second access log: %#v", entries[1])
 	}
 }
+
+func TestMiddlewareEdgeCases(t *testing.T) {
+	t.Run("Flush before WriteHeader marks headers sent so later panic does not corrupt stream", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+		handler := transport.RecoveryMiddleware(logger, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.(http.Flusher).Flush()
+			panic("stream failed after flush")
+		}))
+
+		req := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 after Flush", rec.Code)
+		}
+		if rec.Body.Len() != 0 {
+			t.Fatalf("expected no 500 JSON appended to flushed stream, got: %q", rec.Body.String())
+		}
+	})
+
+	t.Run("1xx informational header does not freeze logged status code", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+		handler := transport.RequestLoggingMiddleware(logger, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusEarlyHints)
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte("created"))
+		}))
+
+		req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		entries := parseJSONLogLines(t, logBuf.String())
+		if len(entries) != 1 || int(entries[0]["status"].(float64)) != http.StatusCreated {
+			t.Fatalf("expected logged status 201 after 103 Early Hints, got: %s", logBuf.String())
+		}
+	})
+
+	t.Run("RecoveryMiddleware clears stale Content-Length and Content-Encoding on 500", func(t *testing.T) {
+		handler := transport.RecoveryMiddleware(nil, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Length", "99999")
+			w.Header().Set("Content-Encoding", "gzip")
+			panic("boom before write")
+		}))
+
+		req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500", rec.Code)
+		}
+		if got := rec.Header().Get("Content-Length"); got != "" {
+			t.Errorf("stale Content-Length not cleared: %q", got)
+		}
+		if got := rec.Header().Get("Content-Encoding"); got != "" {
+			t.Errorf("stale Content-Encoding not cleared: %q", got)
+		}
+	})
+
+	t.Run("handles synthetic request with nil URL without panicking", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+		chain := transport.RequestLoggingMiddleware(
+			logger,
+			transport.RecoveryMiddleware(logger, http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
+				panic("synthetic panic")
+			})),
+		)
+
+		req := &http.Request{Method: http.MethodGet}
+		rec := httptest.NewRecorder()
+		chain.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500", rec.Code)
+		}
+	})
+}
