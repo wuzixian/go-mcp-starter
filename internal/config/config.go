@@ -5,9 +5,12 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -16,16 +19,27 @@ const (
 	// TransportHTTP serves MCP over the Streamable HTTP transport.
 	TransportHTTP = "http"
 
-	DefaultTransport = TransportStdio
-	DefaultAddr      = ":8080"
-	DefaultStateless = true
-	DefaultLogLevel  = "info"
+	DefaultTransport        = TransportStdio
+	DefaultAddr             = ":8080"
+	DefaultStateless        = true
+	DefaultLogLevel         = "info"
+	DefaultPGMaxRows        = 100
+	MaxPGMaxRows            = 1000
+	DefaultPGQueryTimeout   = 5 * time.Second
+	DefaultHTTPTimeout      = 10 * time.Second
+	DefaultHTTPMaxBodyBytes = int64(1 << 20) // 1 MiB (1048576 bytes)
 
-	EnvTransport = "MCP_TRANSPORT"
-	EnvAddr      = "MCP_ADDR"
-	EnvAuthToken = "MCP_AUTH_TOKEN"
-	EnvStateless = "MCP_STATELESS"
-	EnvLogLevel  = "MCP_LOG_LEVEL"
+	EnvTransport        = "MCP_TRANSPORT"
+	EnvAddr             = "MCP_ADDR"
+	EnvAuthToken        = "MCP_AUTH_TOKEN"
+	EnvStateless        = "MCP_STATELESS"
+	EnvLogLevel         = "MCP_LOG_LEVEL"
+	EnvPostgresDSN      = "MCP_POSTGRES_DSN"
+	EnvPGMaxRows        = "MCP_PG_MAX_ROWS"
+	EnvPGQueryTimeout   = "MCP_PG_QUERY_TIMEOUT"
+	EnvAllowedHosts     = "MCP_ALLOWED_HOSTS"
+	EnvHTTPTimeout      = "MCP_HTTP_TIMEOUT"
+	EnvHTTPMaxBodyBytes = "MCP_HTTP_MAX_BODY_BYTES"
 )
 
 // Config holds runtime configuration for the MCP server.
@@ -35,11 +49,29 @@ type Config struct {
 	AuthToken string
 	Stateless bool
 	LogLevel  string
+
+	PostgresDSN    string
+	PGMaxRows      int
+	PGQueryTimeout time.Duration
+
+	AllowedHosts     []string
+	HTTPTimeout      time.Duration
+	HTTPMaxBodyBytes int64
 }
 
 // AuthEnabled reports whether Bearer authentication is configured.
 func (c Config) AuthEnabled() bool {
 	return c.AuthToken != ""
+}
+
+// PostgresEnabled reports whether the read-only PostgreSQL query tool should be registered.
+func (c Config) PostgresEnabled() bool {
+	return c.PostgresDSN != ""
+}
+
+// RestAPIEnabled reports whether the allowlisted REST API proxy tool should be registered.
+func (c Config) RestAPIEnabled() bool {
+	return len(c.AllowedHosts) > 0
 }
 
 // LoadFromOS loads configuration from os.Args[1:] and process environment variables,
@@ -59,11 +91,17 @@ func Load(args []string, getenv func(string) string, output io.Writer) (Config, 
 	}
 
 	cfg := Config{
-		Transport: DefaultTransport,
-		Addr:      DefaultAddr,
-		Stateless: DefaultStateless,
-		LogLevel:  DefaultLogLevel,
+		Transport:        DefaultTransport,
+		Addr:             DefaultAddr,
+		Stateless:        DefaultStateless,
+		LogLevel:         DefaultLogLevel,
+		PGMaxRows:        DefaultPGMaxRows,
+		PGQueryTimeout:   DefaultPGQueryTimeout,
+		HTTPTimeout:      DefaultHTTPTimeout,
+		HTTPMaxBodyBytes: DefaultHTTPMaxBodyBytes,
 	}
+
+	var allowedHostsRaw string
 
 	fs := flag.NewFlagSet("go-mcp-starter", flag.ContinueOnError)
 	fs.SetOutput(output)
@@ -78,6 +116,20 @@ func Load(args []string, getenv func(string) string, output io.Writer) (Config, 
 		fmt.Sprintf("Enable stateless Streamable HTTP mode for horizontal scaling (env: %s)", EnvStateless))
 	fs.StringVar(&cfg.LogLevel, "log-level", DefaultLogLevel,
 		fmt.Sprintf("Log level: debug, info, warn, error (env: %s)", EnvLogLevel))
+
+	fs.StringVar(&cfg.PostgresDSN, "postgres-dsn", "",
+		fmt.Sprintf("Optional PostgreSQL DSN; enables query_postgres tool when set (env: %s)", EnvPostgresDSN))
+	fs.IntVar(&cfg.PGMaxRows, "pg-max-rows", DefaultPGMaxRows,
+		fmt.Sprintf("Maximum rows returned by query_postgres, 1..%d (env: %s)", MaxPGMaxRows, EnvPGMaxRows))
+	fs.DurationVar(&cfg.PGQueryTimeout, "pg-query-timeout", DefaultPGQueryTimeout,
+		fmt.Sprintf("Query execution timeout for query_postgres (env: %s)", EnvPGQueryTimeout))
+
+	fs.StringVar(&allowedHostsRaw, "allowed-hosts", "",
+		fmt.Sprintf("Optional comma-separated host allowlist; enables call_rest_api tool when set (env: %s)", EnvAllowedHosts))
+	fs.DurationVar(&cfg.HTTPTimeout, "http-timeout", DefaultHTTPTimeout,
+		fmt.Sprintf("HTTP request timeout for call_rest_api (env: %s)", EnvHTTPTimeout))
+	fs.Int64Var(&cfg.HTTPMaxBodyBytes, "http-max-body-bytes", DefaultHTTPMaxBodyBytes,
+		fmt.Sprintf("Maximum response body bytes read by call_rest_api (env: %s)", EnvHTTPMaxBodyBytes))
 
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
@@ -121,6 +173,60 @@ func Load(args []string, getenv func(string) string, output io.Writer) (Config, 
 		}
 	}
 
+	if !setFlags["postgres-dsn"] {
+		if v := getenv(EnvPostgresDSN); v != "" {
+			cfg.PostgresDSN = v
+		}
+	}
+	if !setFlags["pg-max-rows"] {
+		if v := strings.TrimSpace(getenv(EnvPGMaxRows)); v != "" {
+			parsed, err := strconv.Atoi(v)
+			if err != nil {
+				return Config{}, fmt.Errorf("invalid %s value %q: %w", EnvPGMaxRows, v, err)
+			}
+			cfg.PGMaxRows = parsed
+		}
+	}
+	if !setFlags["pg-query-timeout"] {
+		if v := strings.TrimSpace(getenv(EnvPGQueryTimeout)); v != "" {
+			parsed, err := time.ParseDuration(v)
+			if err != nil {
+				return Config{}, fmt.Errorf("invalid %s value %q: %w", EnvPGQueryTimeout, v, err)
+			}
+			cfg.PGQueryTimeout = parsed
+		}
+	}
+
+	if !setFlags["allowed-hosts"] {
+		if v := getenv(EnvAllowedHosts); v != "" {
+			allowedHostsRaw = v
+		}
+	}
+	if !setFlags["http-timeout"] {
+		if v := strings.TrimSpace(getenv(EnvHTTPTimeout)); v != "" {
+			parsed, err := time.ParseDuration(v)
+			if err != nil {
+				return Config{}, fmt.Errorf("invalid %s value %q: %w", EnvHTTPTimeout, v, err)
+			}
+			cfg.HTTPTimeout = parsed
+		}
+	}
+	if !setFlags["http-max-body-bytes"] {
+		if v := strings.TrimSpace(getenv(EnvHTTPMaxBodyBytes)); v != "" {
+			parsed, err := strconv.ParseInt(v, 10, 64)
+			if err != nil {
+				return Config{}, fmt.Errorf("invalid %s value %q: %w", EnvHTTPMaxBodyBytes, v, err)
+			}
+			cfg.HTTPMaxBodyBytes = parsed
+		}
+	}
+
+	hosts, err := parseAllowedHosts(allowedHostsRaw)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.AllowedHosts = hosts
+
 	if err := cfg.normalizeAndValidate(); err != nil {
 		return Config{}, err
 	}
@@ -151,5 +257,81 @@ func (c *Config) normalizeAndValidate() error {
 		return fmt.Errorf("invalid log-level %q: must be debug, info, warn, or error", c.LogLevel)
 	}
 
+	c.PostgresDSN = strings.TrimSpace(c.PostgresDSN)
+	if c.PGMaxRows < 1 || c.PGMaxRows > MaxPGMaxRows {
+		return fmt.Errorf("invalid pg-max-rows %d: must be between 1 and %d", c.PGMaxRows, MaxPGMaxRows)
+	}
+	if c.PGQueryTimeout <= 0 {
+		return fmt.Errorf("invalid pg-query-timeout %v: must be positive", c.PGQueryTimeout)
+	}
+
+	if c.HTTPTimeout <= 0 {
+		return fmt.Errorf("invalid http-timeout %v: must be positive", c.HTTPTimeout)
+	}
+	if c.HTTPMaxBodyBytes <= 0 {
+		return fmt.Errorf("invalid http-max-body-bytes %d: must be positive", c.HTTPMaxBodyBytes)
+	}
+
+	return nil
+}
+
+func parseAllowedHosts(raw string) ([]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+
+	parts := strings.Split(raw, ",")
+	seen := make(map[string]struct{}, len(parts))
+	hosts := make([]string, 0, len(parts))
+
+	for _, part := range parts {
+		entry := strings.ToLower(strings.TrimSpace(part))
+		if entry == "" {
+			continue
+		}
+		if err := validateAllowedHostEntry(entry); err != nil {
+			return nil, fmt.Errorf("invalid allowed-hosts entry %q: %w", part, err)
+		}
+		if _, exists := seen[entry]; exists {
+			continue
+		}
+		seen[entry] = struct{}{}
+		hosts = append(hosts, entry)
+	}
+
+	if len(hosts) == 0 {
+		return nil, nil
+	}
+	return hosts, nil
+}
+
+func validateAllowedHostEntry(entry string) error {
+	if strings.Contains(entry, "://") ||
+		strings.ContainsAny(entry, "/?#@ \t\r\n") {
+		return errors.New("must be a bare host or host:port without scheme, path, or whitespace")
+	}
+
+	// Allow host:port form (including bracketed IPv6 like [::1]:8080).
+	if host, portStr, err := net.SplitHostPort(entry); err == nil {
+		if strings.TrimSpace(host) == "" {
+			return errors.New("empty host")
+		}
+		port, portErr := strconv.Atoi(portStr)
+		if portErr != nil || port < 1 || port > 65535 {
+			return fmt.Errorf("invalid port %q", portStr)
+		}
+		return nil
+	}
+
+	// Bare host (hostname or IP literal).
+	trimmed := strings.TrimPrefix(strings.TrimSuffix(entry, "]"), "[")
+	if trimmed == "" {
+		return errors.New("empty host")
+	}
+	if strings.Contains(trimmed, ":") {
+		if _, err := netip.ParseAddr(trimmed); err != nil {
+			return errors.New("invalid host or IPv6 address")
+		}
+	}
 	return nil
 }

@@ -2,8 +2,12 @@ package server_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +15,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/wuzixian/go-mcp-starter/internal/server"
+	"github.com/wuzixian/go-mcp-starter/internal/tools"
 )
 
 func setupTestSession(t *testing.T, cfg server.Config) (*mcp.ClientSession, context.CancelFunc, <-chan error) {
@@ -302,6 +307,158 @@ func TestGracefulShutdownOnContextCancel(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("server did not exit after context cancellation")
 	}
+}
+
+type fakePGDB struct{}
+type fakePGTx struct{}
+type fakePGRows struct{ idx int }
+
+func (fakePGDB) BeginTx(_ context.Context, opts *sql.TxOptions) (tools.SQLReadOnlyTx, error) {
+	if opts == nil || !opts.ReadOnly {
+		return nil, errors.New("expected read-only transaction")
+	}
+	return fakePGTx{}, nil
+}
+
+func (fakePGTx) QueryContext(_ context.Context, _ string, _ ...any) (tools.SQLRows, error) {
+	return &fakePGRows{}, nil
+}
+
+func (fakePGTx) Rollback() error { return nil }
+
+func (r *fakePGRows) Columns() ([]string, error) { return []string{"id", "status"}, nil }
+func (r *fakePGRows) Next() bool {
+	if r.idx > 0 {
+		return false
+	}
+	r.idx++
+	return true
+}
+func (r *fakePGRows) Scan(dest ...any) error {
+	*(dest[0].(*any)) = int64(7)
+	*(dest[1].(*any)) = "active"
+	return nil
+}
+func (r *fakePGRows) Err() error   { return nil }
+func (r *fakePGRows) Close() error { return nil }
+
+func TestServerRegistersAndCallsOptionalTools(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer ts.Close()
+
+	parsedURL, err := url.Parse(ts.URL)
+	if err != nil {
+		t.Fatalf("url.Parse: %v", err)
+	}
+
+	session, _, _ := setupTestSession(t, server.Config{
+		Postgres: &tools.PostgresConfig{
+			DB:           fakePGDB{},
+			MaxRows:      10,
+			QueryTimeout: 2 * time.Second,
+		},
+		RestAPI: &tools.RestConfig{
+			AllowedHosts:    []string{parsedURL.Host},
+			Timeout:         2 * time.Second,
+			MaxBodyBytes:    1024,
+			AllowPrivateIPs: true,
+		},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	listRes, err := session.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools failed: %v", err)
+	}
+	names := make(map[string]bool, len(listRes.Tools))
+	for _, tool := range listRes.Tools {
+		names[tool.Name] = true
+	}
+	for _, want := range []string{server.HealthCheckToolName, tools.QueryPostgresToolName, tools.CallRESTAPIToolName} {
+		if !names[want] {
+			t.Fatalf("expected tool %q to be registered; got %v", want, names)
+		}
+	}
+
+	t.Run("query_postgres succeeds on valid SELECT", func(t *testing.T) {
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name:      tools.QueryPostgresToolName,
+			Arguments: map[string]any{"sql": "SELECT id, status FROM jobs"},
+		})
+		if err != nil {
+			t.Fatalf("CallTool query_postgres failed: %v", err)
+		}
+		if res.IsError {
+			t.Fatalf("expected IsError=false, got true: %#v", res.Content)
+		}
+		raw, err := json.Marshal(res.StructuredContent)
+		if err != nil {
+			t.Fatalf("marshal StructuredContent: %v", err)
+		}
+		var out tools.QueryPostgresOutput
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("unmarshal QueryPostgresOutput: %v", err)
+		}
+		if out.RowCount != 1 || out.Truncated || len(out.Columns) != 2 {
+			t.Fatalf("unexpected QueryPostgresOutput: %+v", out)
+		}
+	})
+
+	t.Run("query_postgres returns tool error on blocked write query", func(t *testing.T) {
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name:      tools.QueryPostgresToolName,
+			Arguments: map[string]any{"sql": "DELETE FROM jobs"},
+		})
+		if err != nil {
+			t.Fatalf("CallTool protocol error: %v", err)
+		}
+		if !res.IsError {
+			t.Fatal("expected IsError=true for blocked DELETE query")
+		}
+	})
+
+	t.Run("call_rest_api succeeds on allowlisted host", func(t *testing.T) {
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name:      tools.CallRESTAPIToolName,
+			Arguments: map[string]any{"url": ts.URL + "/ping"},
+		})
+		if err != nil {
+			t.Fatalf("CallTool call_rest_api failed: %v", err)
+		}
+		if res.IsError {
+			t.Fatalf("expected IsError=false, got true: %#v", res.Content)
+		}
+		raw, err := json.Marshal(res.StructuredContent)
+		if err != nil {
+			t.Fatalf("marshal StructuredContent: %v", err)
+		}
+		var out tools.CallRESTAPIOutput
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("unmarshal CallRESTAPIOutput: %v", err)
+		}
+		if out.StatusCode != http.StatusOK || out.Body != `{"ok":true}` {
+			t.Fatalf("unexpected CallRESTAPIOutput: %+v", out)
+		}
+	})
+
+	t.Run("call_rest_api returns tool error on non-allowlisted host", func(t *testing.T) {
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name:      tools.CallRESTAPIToolName,
+			Arguments: map[string]any{"url": "https://blocked.example.com/data"},
+		})
+		if err != nil {
+			t.Fatalf("CallTool protocol error: %v", err)
+		}
+		if !res.IsError {
+			t.Fatal("expected IsError=true for disallowed host")
+		}
+	})
 }
 
 func assertHealthOutput(t *testing.T, got server.HealthCheckOutput, wantService, wantVersion, wantTimestamp, wantEcho string) {

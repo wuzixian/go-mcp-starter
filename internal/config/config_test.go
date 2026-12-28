@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"errors"
 	"flag"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/wuzixian/go-mcp-starter/internal/config"
 )
@@ -40,15 +42,39 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.LogLevel != config.DefaultLogLevel {
 		t.Errorf("LogLevel = %q, want %q", cfg.LogLevel, config.DefaultLogLevel)
 	}
+	if cfg.PostgresDSN != "" || cfg.PostgresEnabled() {
+		t.Errorf("expected Postgres disabled by default, got DSN=%q", cfg.PostgresDSN)
+	}
+	if cfg.PGMaxRows != config.DefaultPGMaxRows {
+		t.Errorf("PGMaxRows = %d, want %d", cfg.PGMaxRows, config.DefaultPGMaxRows)
+	}
+	if cfg.PGQueryTimeout != config.DefaultPGQueryTimeout {
+		t.Errorf("PGQueryTimeout = %v, want %v", cfg.PGQueryTimeout, config.DefaultPGQueryTimeout)
+	}
+	if len(cfg.AllowedHosts) != 0 || cfg.RestAPIEnabled() {
+		t.Errorf("expected RestAPI disabled by default, got AllowedHosts=%v", cfg.AllowedHosts)
+	}
+	if cfg.HTTPTimeout != config.DefaultHTTPTimeout {
+		t.Errorf("HTTPTimeout = %v, want %v", cfg.HTTPTimeout, config.DefaultHTTPTimeout)
+	}
+	if cfg.HTTPMaxBodyBytes != config.DefaultHTTPMaxBodyBytes {
+		t.Errorf("HTTPMaxBodyBytes = %d, want %d", cfg.HTTPMaxBodyBytes, config.DefaultHTTPMaxBodyBytes)
+	}
 }
 
 func TestLoadFromEnvironment(t *testing.T) {
 	env := envMap(map[string]string{
-		config.EnvTransport: "HTTP",
-		config.EnvAddr:      "127.0.0.1:9090",
-		config.EnvAuthToken: "env-secret-token",
-		config.EnvStateless: "false",
-		config.EnvLogLevel:  "DEBUG",
+		config.EnvTransport:        "HTTP",
+		config.EnvAddr:             "127.0.0.1:9090",
+		config.EnvAuthToken:        "env-secret-token",
+		config.EnvStateless:        "false",
+		config.EnvLogLevel:         "DEBUG",
+		config.EnvPostgresDSN:      "postgres://user:pass@localhost:5432/app?sslmode=disable",
+		config.EnvPGMaxRows:        "250",
+		config.EnvPGQueryTimeout:   "12s",
+		config.EnvAllowedHosts:     "API.GITHUB.COM, httpbin.org, api.github.com, example.com:8443",
+		config.EnvHTTPTimeout:      "15s",
+		config.EnvHTTPMaxBodyBytes: "524288",
 	})
 
 	cfg, err := config.Load(nil, env, nil)
@@ -74,15 +100,40 @@ func TestLoadFromEnvironment(t *testing.T) {
 	if cfg.LogLevel != "debug" {
 		t.Errorf("LogLevel = %q, want %q", cfg.LogLevel, "debug")
 	}
+	if !cfg.PostgresEnabled() || cfg.PostgresDSN != "postgres://user:pass@localhost:5432/app?sslmode=disable" {
+		t.Errorf("unexpected PostgresDSN = %q", cfg.PostgresDSN)
+	}
+	if cfg.PGMaxRows != 250 {
+		t.Errorf("PGMaxRows = %d, want 250", cfg.PGMaxRows)
+	}
+	if cfg.PGQueryTimeout != 12*time.Second {
+		t.Errorf("PGQueryTimeout = %v, want 12s", cfg.PGQueryTimeout)
+	}
+	wantHosts := []string{"api.github.com", "httpbin.org", "example.com:8443"}
+	if !cfg.RestAPIEnabled() || !reflect.DeepEqual(cfg.AllowedHosts, wantHosts) {
+		t.Errorf("AllowedHosts = %v, want %v", cfg.AllowedHosts, wantHosts)
+	}
+	if cfg.HTTPTimeout != 15*time.Second {
+		t.Errorf("HTTPTimeout = %v, want 15s", cfg.HTTPTimeout)
+	}
+	if cfg.HTTPMaxBodyBytes != 524288 {
+		t.Errorf("HTTPMaxBodyBytes = %d, want 524288", cfg.HTTPMaxBodyBytes)
+	}
 }
 
 func TestLoadFlagsOverrideEnvironment(t *testing.T) {
 	env := envMap(map[string]string{
-		config.EnvTransport: "http",
-		config.EnvAddr:      ":9999",
-		config.EnvAuthToken: "env-secret",
-		config.EnvStateless: "not-a-bool",
-		config.EnvLogLevel:  "error",
+		config.EnvTransport:        "http",
+		config.EnvAddr:             ":9999",
+		config.EnvAuthToken:        "env-secret",
+		config.EnvStateless:        "not-a-bool",
+		config.EnvLogLevel:         "error",
+		config.EnvPostgresDSN:      "postgres://env/db",
+		config.EnvPGMaxRows:        "not-an-int",
+		config.EnvPGQueryTimeout:   "not-a-duration",
+		config.EnvAllowedHosts:     "https://invalid-env-host",
+		config.EnvHTTPTimeout:      "bad-dur",
+		config.EnvHTTPMaxBodyBytes: "bad-int",
 	})
 
 	args := []string{
@@ -91,6 +142,12 @@ func TestLoadFlagsOverrideEnvironment(t *testing.T) {
 		"--auth-token=",
 		"--stateless=false",
 		"--log-level", "warn",
+		"--postgres-dsn=",
+		"--pg-max-rows", "50",
+		"--pg-query-timeout", "3s",
+		"--allowed-hosts", "httpbin.org",
+		"--http-timeout", "8s",
+		"--http-max-body-bytes", "65536",
 	}
 
 	cfg, err := config.Load(args, env, nil)
@@ -113,17 +170,39 @@ func TestLoadFlagsOverrideEnvironment(t *testing.T) {
 	if cfg.LogLevel != "warn" {
 		t.Errorf("LogLevel = %q, want %q", cfg.LogLevel, "warn")
 	}
+	if cfg.PostgresEnabled() {
+		t.Errorf("PostgresDSN = %q, want empty overridden by --postgres-dsn=", cfg.PostgresDSN)
+	}
+	if cfg.PGMaxRows != 50 {
+		t.Errorf("PGMaxRows = %d, want 50", cfg.PGMaxRows)
+	}
+	if cfg.PGQueryTimeout != 3*time.Second {
+		t.Errorf("PGQueryTimeout = %v, want 3s", cfg.PGQueryTimeout)
+	}
+	if !reflect.DeepEqual(cfg.AllowedHosts, []string{"httpbin.org"}) {
+		t.Errorf("AllowedHosts = %v, want [httpbin.org]", cfg.AllowedHosts)
+	}
+	if cfg.HTTPTimeout != 8*time.Second {
+		t.Errorf("HTTPTimeout = %v, want 8s", cfg.HTTPTimeout)
+	}
+	if cfg.HTTPMaxBodyBytes != 65536 {
+		t.Errorf("HTTPMaxBodyBytes = %d, want 65536", cfg.HTTPMaxBodyBytes)
+	}
 }
 
 func TestLoadPartialFlagOverridePreservesOtherEnvVars(t *testing.T) {
 	env := envMap(map[string]string{
-		config.EnvTransport: "http",
-		config.EnvAddr:      ":8081",
-		config.EnvAuthToken: "env-token",
-		config.EnvStateless: "false",
+		config.EnvTransport:    "http",
+		config.EnvAddr:         ":8081",
+		config.EnvAuthToken:    "env-token",
+		config.EnvStateless:    "false",
+		config.EnvPostgresDSN:  "postgres://localhost/test",
+		config.EnvPGMaxRows:    "200",
+		config.EnvAllowedHosts: "api.github.com",
+		config.EnvHTTPTimeout:  "7s",
 	})
 
-	cfg, err := config.Load([]string{"--addr", ":8082"}, env, nil)
+	cfg, err := config.Load([]string{"--addr", ":8082", "--pg-max-rows", "150"}, env, nil)
 	if err != nil {
 		t.Fatalf("Load returned unexpected error: %v", err)
 	}
@@ -139,6 +218,18 @@ func TestLoadPartialFlagOverridePreservesOtherEnvVars(t *testing.T) {
 	}
 	if cfg.Stateless {
 		t.Error("Stateless = true, want false")
+	}
+	if cfg.PostgresDSN != "postgres://localhost/test" {
+		t.Errorf("PostgresDSN = %q, want preserved env DSN", cfg.PostgresDSN)
+	}
+	if cfg.PGMaxRows != 150 {
+		t.Errorf("PGMaxRows = %d, want 150", cfg.PGMaxRows)
+	}
+	if !reflect.DeepEqual(cfg.AllowedHosts, []string{"api.github.com"}) {
+		t.Errorf("AllowedHosts = %v, want [api.github.com]", cfg.AllowedHosts)
+	}
+	if cfg.HTTPTimeout != 7*time.Second {
+		t.Errorf("HTTPTimeout = %v, want 7s", cfg.HTTPTimeout)
 	}
 }
 
@@ -175,6 +266,61 @@ func TestLoadValidationErrors(t *testing.T) {
 			wantSub: "invalid log-level",
 		},
 		{
+			name:    "pg-max-rows exceeds 1000",
+			args:    []string{"--pg-max-rows", "1001"},
+			wantSub: "invalid pg-max-rows",
+		},
+		{
+			name:    "pg-max-rows zero",
+			env:     map[string]string{config.EnvPGMaxRows: "0"},
+			wantSub: "invalid pg-max-rows",
+		},
+		{
+			name:    "pg-max-rows non-integer env",
+			env:     map[string]string{config.EnvPGMaxRows: "abc"},
+			wantSub: config.EnvPGMaxRows,
+		},
+		{
+			name:    "pg-query-timeout non-positive",
+			args:    []string{"--pg-query-timeout", "0s"},
+			wantSub: "invalid pg-query-timeout",
+		},
+		{
+			name:    "pg-query-timeout invalid env",
+			env:     map[string]string{config.EnvPGQueryTimeout: "five"},
+			wantSub: config.EnvPGQueryTimeout,
+		},
+		{
+			name:    "allowed-hosts with scheme rejected",
+			env:     map[string]string{config.EnvAllowedHosts: "https://api.github.com"},
+			wantSub: "invalid allowed-hosts",
+		},
+		{
+			name:    "allowed-hosts with path rejected",
+			args:    []string{"--allowed-hosts", "api.github.com/users"},
+			wantSub: "invalid allowed-hosts",
+		},
+		{
+			name:    "http-timeout negative",
+			args:    []string{"--http-timeout", "-1s"},
+			wantSub: "invalid http-timeout",
+		},
+		{
+			name:    "http-timeout invalid env",
+			env:     map[string]string{config.EnvHTTPTimeout: "fast"},
+			wantSub: config.EnvHTTPTimeout,
+		},
+		{
+			name:    "http-max-body-bytes zero",
+			args:    []string{"--http-max-body-bytes", "0"},
+			wantSub: "invalid http-max-body-bytes",
+		},
+		{
+			name:    "http-max-body-bytes invalid env",
+			env:     map[string]string{config.EnvHTTPMaxBodyBytes: "1MB"},
+			wantSub: config.EnvHTTPMaxBodyBytes,
+		},
+		{
 			name:    "unexpected positional argument",
 			args:    []string{"extra-arg"},
 			wantSub: "unexpected positional arguments",
@@ -207,7 +353,11 @@ func TestLoadHelpWritesToProvidedOutput(t *testing.T) {
 		t.Fatalf("err = %v, want flag.ErrHelp", err)
 	}
 	usage := out.String()
-	for _, flagName := range []string{"transport", "addr", "auth-token", "stateless", "log-level"} {
+	for _, flagName := range []string{
+		"transport", "addr", "auth-token", "stateless", "log-level",
+		"postgres-dsn", "pg-max-rows", "pg-query-timeout",
+		"allowed-hosts", "http-timeout", "http-max-body-bytes",
+	} {
 		if !strings.Contains(usage, flagName) {
 			t.Errorf("usage output missing flag %q:\n%s", flagName, usage)
 		}

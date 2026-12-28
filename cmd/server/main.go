@@ -16,6 +16,7 @@ import (
 
 	"github.com/wuzixian/go-mcp-starter/internal/config"
 	"github.com/wuzixian/go-mcp-starter/internal/server"
+	"github.com/wuzixian/go-mcp-starter/internal/tools"
 	"github.com/wuzixian/go-mcp-starter/internal/transport"
 )
 
@@ -23,16 +24,20 @@ import (
 var version = server.DefaultVersion
 
 func main() {
+	os.Exit(run())
+}
+
+func run() int {
 	// Stdio transport owns stdout for JSON-RPC frames; all logs must go to stderr.
 	log.SetOutput(os.Stderr)
 
 	cfg, err := config.LoadFromOS()
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			os.Exit(0)
+			return 0
 		}
 		_, _ = fmt.Fprintf(os.Stderr, "configuration error: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 
 	logger := newStderrLogger(cfg.LogLevel)
@@ -41,10 +46,45 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	var pgCfg *tools.PostgresConfig
+	if cfg.PostgresEnabled() {
+		db, openErr := tools.OpenPostgresDB(cfg.PostgresDSN)
+		if openErr != nil {
+			logger.Error("failed to initialize PostgreSQL connection pool", slog.Any("error", openErr))
+			return 1
+		}
+		defer func() {
+			if closeErr := db.Close(); closeErr != nil {
+				logger.Error("failed to close PostgreSQL connection pool", slog.Any("error", closeErr))
+			} else {
+				logger.Info("PostgreSQL connection pool closed")
+			}
+		}()
+
+		pgCfg = &tools.PostgresConfig{
+			DB:           tools.NewSQLDBAdapter(db),
+			MaxRows:      cfg.PGMaxRows,
+			QueryTimeout: cfg.PGQueryTimeout,
+			Logger:       logger,
+		}
+	}
+
+	var restCfg *tools.RestConfig
+	if cfg.RestAPIEnabled() {
+		restCfg = &tools.RestConfig{
+			AllowedHosts: cfg.AllowedHosts,
+			Timeout:      cfg.HTTPTimeout,
+			MaxBodyBytes: cfg.HTTPMaxBodyBytes,
+			Logger:       logger,
+		}
+	}
+
 	srv := server.New(server.Config{
-		Name:    server.DefaultServiceName,
-		Version: version,
-		Logger:  logger,
+		Name:     server.DefaultServiceName,
+		Version:  version,
+		Logger:   logger,
+		Postgres: pgCfg,
+		RestAPI:  restCfg,
 	})
 
 	switch cfg.Transport {
@@ -59,9 +99,10 @@ func main() {
 		switch {
 		case err == nil, errors.Is(err, context.Canceled), errors.Is(err, mcp.ErrConnectionClosed):
 			logger.Info("MCP server stopped cleanly")
+			return 0
 		default:
 			logger.Error("MCP server exited with error", slog.Any("error", err))
-			os.Exit(1)
+			return 1
 		}
 
 	case config.TransportHTTP:
@@ -75,13 +116,14 @@ func main() {
 		})
 		if err != nil {
 			logger.Error("MCP HTTP server exited with error", slog.Any("error", err))
-			os.Exit(1)
+			return 1
 		}
 		logger.Info("MCP HTTP server stopped cleanly")
+		return 0
 
 	default:
 		logger.Error("unsupported transport", slog.String("transport", cfg.Transport))
-		os.Exit(1)
+		return 1
 	}
 }
 

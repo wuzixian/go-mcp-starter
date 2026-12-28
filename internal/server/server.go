@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/wuzixian/go-mcp-starter/internal/tools"
 )
 
 const (
@@ -27,6 +29,14 @@ type Config struct {
 	Logger       *slog.Logger
 	// Now returns the current time. Defaults to time.Now when nil.
 	Now func() time.Time
+
+	// Postgres configures the optional query_postgres tool.
+	// When nil or Postgres.DB is nil, query_postgres is not registered.
+	Postgres *tools.PostgresConfig
+
+	// RestAPI configures the optional call_rest_api tool.
+	// When nil or RestAPI.AllowedHosts is empty, call_rest_api is not registered.
+	RestAPI *tools.RestConfig
 }
 
 // Server wraps the underlying MCP server with application configuration and tool registrations.
@@ -49,7 +59,7 @@ type HealthCheckOutput struct {
 	Echo      string `json:"echo" jsonschema:"Echoed message from the input, or empty string if omitted"`
 }
 
-// New constructs a configured MCP server and registers all built-in tools.
+// New constructs a configured MCP server and registers all enabled tools.
 func New(cfg Config) *Server {
 	if cfg.Name == "" {
 		cfg.Name = DefaultServiceName
@@ -118,6 +128,33 @@ func (s *Server) registerTools() {
 		},
 		s.handleHealthCheck,
 	)
+
+	if s.cfg.Postgres != nil && s.cfg.Postgres.DB != nil {
+		pgCfg := *s.cfg.Postgres
+		if pgCfg.Logger == nil {
+			pgCfg.Logger = s.cfg.Logger
+		}
+		tools.RegisterPostgresTool(s.mcp, pgCfg)
+		s.cfg.Logger.Info("registered MCP tool",
+			slog.String("tool", tools.QueryPostgresToolName),
+			slog.Int("max_rows", pgCfg.MaxRows),
+			slog.Duration("query_timeout", pgCfg.QueryTimeout),
+		)
+	}
+
+	if s.cfg.RestAPI != nil && len(s.cfg.RestAPI.AllowedHosts) > 0 {
+		restCfg := *s.cfg.RestAPI
+		if restCfg.Logger == nil {
+			restCfg.Logger = s.cfg.Logger
+		}
+		tools.RegisterRestTool(s.mcp, restCfg)
+		s.cfg.Logger.Info("registered MCP tool",
+			slog.String("tool", tools.CallRESTAPIToolName),
+			slog.Int("allowed_hosts_count", len(restCfg.AllowedHosts)),
+			slog.Duration("timeout", restCfg.Timeout),
+			slog.Int64("max_body_bytes", restCfg.MaxBodyBytes),
+		)
+	}
 }
 
 func (s *Server) handleHealthCheck(
