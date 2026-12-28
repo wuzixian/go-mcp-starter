@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "go-mcp-starter": {
+      "command": "/absolute/path/to/go-mcp-starter/bin/go-mcp-starter",
+      "args": [
+        "--transport",
+        "stdio"
+      ],
+      "env": {
+        "MCP_LOG_LEVEL": "info",
+        "MCP_POSTGRES_DSN": "postgres://mcp_readonly:mcp_readonly_pass@127.0.0.1:5432/demo_shop?sslmode=disable",
+        "MCP_PG_MAX_ROWS": "100",
+        "MCP_PG_QUERY_TIMEOUT": "5s",
+        "MCP_ALLOWED_HOSTS": "api.github.com,httpbin.org",
+        "MCP_HTTP_TIMEOUT": "10s",
+        "MCP_HTTP_MAX_BODY_BYTES": "1048576"
+      }
+    }
+  }
+}

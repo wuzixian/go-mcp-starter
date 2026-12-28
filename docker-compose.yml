@@ -1,0 +1,48 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-demo_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-demo_admin_pass}
+      POSTGRES_DB: ${POSTGRES_DB:-demo_shop}
+    volumes:
+      - ./examples/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-demo_admin} -d ${POSTGRES_DB:-demo_shop}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
+
+  mcp-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${MCP_PORT:-8080}:8080"
+    environment:
+      MCP_TRANSPORT: http
+      MCP_ADDR: ":8080"
+      MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:-demo-dev-token-change-me}
+      MCP_STATELESS: ${MCP_STATELESS:-true}
+      MCP_LOG_LEVEL: ${MCP_LOG_LEVEL:-info}
+      MCP_POSTGRES_DSN: ${MCP_POSTGRES_DSN:-postgres://mcp_readonly:mcp_readonly_pass@postgres:5432/demo_shop?sslmode=disable}
+      MCP_PG_MAX_ROWS: ${MCP_PG_MAX_ROWS:-100}
+      MCP_PG_QUERY_TIMEOUT: ${MCP_PG_QUERY_TIMEOUT:-5s}
+      MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-api.github.com,httpbin.org}
+      MCP_HTTP_TIMEOUT: ${MCP_HTTP_TIMEOUT:-10s}
+      MCP_HTTP_MAX_BODY_BYTES: ${MCP_HTTP_MAX_BODY_BYTES:-1048576}
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+volumes:
+  pg_data:

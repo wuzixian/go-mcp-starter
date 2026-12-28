@@ -76,7 +76,8 @@ func (o *HTTPOptions) withDefaults() HTTPOptions {
 
 // NewHTTPHandler constructs the HTTP mux mounting the Streamable HTTP MCP handler
 // at /mcp (protected by optional Bearer authentication) and an unauthenticated
-// health probe at /healthz.
+// health probe at /healthz, wrapped with structured request logging and panic
+// recovery middleware.
 func NewHTTPHandler(mcpServer *mcp.Server, opts HTTPOptions) http.Handler {
 	cfg := opts.withDefaults()
 
@@ -108,7 +109,7 @@ func NewHTTPHandler(mcpServer *mcp.Server, opts HTTPOptions) http.Handler {
 		_ = json.NewEncoder(w).Encode(resp)
 	})
 
-	return mux
+	return RequestLoggingMiddleware(cfg.Logger, RecoveryMiddleware(cfg.Logger, mux))
 }
 
 // NewHTTPServer builds an *http.Server with safe timeouts and structured error logging.

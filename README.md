@@ -1,122 +1,248 @@
 # go-mcp-starter
 
-A minimal, production-ready Go [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server starter built on the official [`github.com/modelcontextprotocol/go-sdk`](https://github.com/modelcontextprotocol/go-sdk).
+**Production-Ready Go Model Context Protocol (MCP) Server Starter** built on the official [`github.com/modelcontextprotocol/go-sdk`](https://github.com/modelcontextprotocol/go-sdk).
 
-## Capabilities
+> Ship secure, observable, horizontally scalable Go MCP servers out of the box—complete with dual transports (Stdio & Streamable HTTP), constant-time Bearer auth, panic recovery, secret-safe structured logging, multi-layer read-only PostgreSQL querying, anti-SSRF REST proxying, and a 30-second Docker Compose demo stack.
 
-- **Dual Transports**:
-  - **Stdio Transport** (default): Serves MCP over `stdin`/`stdout` with JSON-RPC framing.
-  - **Streamable HTTP Transport**: Built on the official SDK's `mcp.NewStreamableHTTPHandler` mounted at `/mcp`, defaulting to stateless mode for horizontal container scaling, plus an unauthenticated `GET /healthz` probe.
-- **Unified Configuration**: Supports CLI flags and environment variables with deterministic precedence (`CLI flags > environment variables > defaults`).
-- **Bearer Token Authentication**: Optional constant-time (`crypto/subtle.ConstantTimeCompare`) `Authorization: Bearer <token>` middleware on `/mcp` returning `401 Unauthorized` with `WWW-Authenticate: Bearer` on failure, and emitting a clear warning to `stderr` when running HTTP mode without a token.
-- **Production HTTP Hygiene**: Configures `ReadHeaderTimeout` and `IdleTimeout` (leaving `WriteTimeout` unbounded for streaming responses) and shuts down gracefully on `SIGINT`/`SIGTERM` (including closing PostgreSQL pools cleanly).
-- **Stderr-Only Structured Logging**: Uses `log/slog` (JSON format) written strictly to `stderr` so `stdout` is never polluted.
-- **Zero-Dependency Default Startup + Opt-in Production Tools**:
-  - **`health_check`** (always enabled): Liveness and metadata verification tool.
-  - **`query_postgres`** (enabled when `MCP_POSTGRES_DSN` / `--postgres-dsn` is set): Multi-layer read-only PostgreSQL query tool backed by `pgx/v5/stdlib`.
-  - **`call_rest_api`** (enabled when `MCP_ALLOWED_HOSTS` / `--allowed-hosts` is set): Allowlisted, anti-SSRF external REST API proxy tool.
-- **Automated Tests**: Race-tested unit and integration tests covering configuration, Bearer auth, Streamable HTTP E2E, SQL injection/read-only enforcement, SSRF/redirect/retry protections, and MCP tool invocation without requiring live external services.
+---
 
-## Project Layout
+## Highlights
 
-```text
-.
-├── cmd/
-│   └── server/
-│       └── main.go              # CLI entrypoint, resource lifecycle, signal handling, transport dispatch
-└── internal/
-    ├── config/
-    │   ├── config.go            # CLI flag & environment configuration loader
-    │   └── config_test.go       # Configuration precedence & validation tests
-    ├── server/
-    │   ├── server.go            # MCP server construction & conditional tool registration
-    │   └── server_test.go       # In-memory client/server integration tests
-    ├── tools/
-    │   ├── postgres.go          # Read-only PostgreSQL query tool (pgx/v5/stdlib)
-    │   ├── postgres_test.go     # SQL safety, ReadOnly tx, truncation & timeout unit tests
-    │   ├── rest.go              # Allowlisted + anti-SSRF REST API proxy tool
-    │   └── rest_test.go         # Allowlist, SSRF, redirect, truncation, retry & timeout tests
-    └── transport/
-        ├── auth.go              # Constant-time Bearer token auth middleware
-        ├── auth_test.go         # Bearer middleware unit tests
-        ├── http.go              # Streamable HTTP handler, /healthz, graceful server
-        └── http_test.go         # HTTP unit tests & Streamable HTTP E2E tests
+- **Dual Transport (Stdio + Streamable HTTP)**: Runs natively over `stdin`/`stdout` for local desktop/IDE clients or over the official SDK's Streamable HTTP transport (`/mcp`, stateless by default for horizontal scaling) with an unauthenticated `GET /healthz` probe.
+- **Constant-Time Bearer Authentication**: Protects `/mcp` using `crypto/subtle.ConstantTimeCompare` against strict `Authorization: Bearer <token>` headers, returns `401 Unauthorized` with `WWW-Authenticate: Bearer`, and logs an explicit warning when HTTP mode is started without a token.
+- **Production HTTP Middleware**:
+  - **Panic Recovery**: Catches handler panics, logs stack traces via `slog` to `stderr`, and returns a generic `500` JSON response without leaking internals.
+  - **Secret-Safe Request Logging**: Records `method`, `path`, `status`, `duration_ms`, and `remote_addr` as JSON to `stderr` while never logging `Authorization`, cookies, API keys, or query strings; preserves `http.Flusher` / `http.ResponseController` for SSE streaming.
+- **Multi-Layer Read-Only PostgreSQL (`query_postgres`)**: Opt-in tool backed by `pgx/v5/stdlib` combining lexical SQL validation, `sql.TxOptions{ReadOnly: true}` transactions, query timeouts, row caps, and least-privilege DB role isolation in Docker Compose.
+- **Anti-SSRF REST API Proxy (`call_rest_api`)**: Opt-in outbound HTTP(S) tool enforcing strict host allowlists, proxy-bypass prevention, custom `DialContext` private/link-local/loopback/CGNAT/NAT64 IP blocking, DNS-rebinding defense, redirect allowlist re-validation, response body caps, and single-retry backoff for transient `GET` failures.
+- **Graceful Shutdown & Container Hardening**: Safe HTTP timeouts (`ReadHeaderTimeout`, `IdleTimeout`, unbounded `WriteTimeout` for SSE), clean `SIGINT`/`SIGTERM` draining (HTTP server + PostgreSQL pool), and a minimal non-root Alpine multi-stage Dockerfile with `HEALTHCHECK`.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Clients["MCP Clients"]
+        IDE["Cursor / Claude Desktop<br/>(Stdio or HTTP)"]
+        APP["Remote Agent / Gateway<br/>(Streamable HTTP + Bearer)"]
+    end
+
+    subgraph Server["go-mcp-starter (Go 1.26 + Official MCP Go SDK)"]
+        direction TB
+        STDIO["Stdio Transport<br/>(JSON-RPC over stdin/stdout)"]
+
+        subgraph HTTP["Streamable HTTP Server (:8080)"]
+            LOG["RequestLoggingMiddleware<br/>(JSON stderr, zero secrets)"]
+            REC["RecoveryMiddleware<br/>(stack to stderr, generic 500)"]
+            HEALTH["GET /healthz<br/>(unauthenticated probe)"]
+            AUTH["BearerAuthMiddleware<br/>(constant-time compare)"]
+            MCPH["StreamableHTTPHandler<br/>(POST/GET /mcp, stateless)"]
+            LOG --> REC
+            REC --> HEALTH
+            REC --> AUTH --> MCPH
+        end
+
+        CORE["MCP Server Core<br/>(Config Precedence: Flags > Env > Defaults)"]
+
+        subgraph Tools["Registered Tools"]
+            T1["health_check<br/>(always enabled)"]
+            T2["query_postgres<br/>(SQL guard + ReadOnly Tx + row/time cap)"]
+            T3["call_rest_api<br/>(Host allowlist + Anti-SSRF DialContext)"]
+        end
+
+        STDIO --> CORE
+        MCPH --> CORE
+        CORE --> T1
+        CORE --> T2
+        CORE --> T3
+    end
+
+    subgraph External["Downstream Dependencies (Opt-in)"]
+        PG[("PostgreSQL<br/>(mcp_readonly role)")]
+        API["Allowlisted REST APIs<br/>(e.g., api.github.com)"]
+    end
+
+    IDE -.->|"Stdio"| STDIO
+    IDE -.->|"HTTP"| LOG
+    APP -->|"HTTPS / HTTP"| LOG
+    T2 -->|"pgx/v5 ReadOnly Tx"| PG
+    T3 -->|"Validated Public IP"| API
 ```
 
-## Prerequisites
+---
 
-- Go 1.24+
+## 30-Second Quick Start (Docker Compose)
 
-## Configuration
+Spin up a seeded PostgreSQL database (`customers` and `orders` tables + least-privilege `mcp_readonly` role) alongside `go-mcp-starter` running in Streamable HTTP mode with Bearer authentication, `query_postgres`, and `call_rest_api` enabled:
 
-CLI flags always take precedence over environment variables. Leaving `MCP_POSTGRES_DSN` and `MCP_ALLOWED_HOSTS` unset starts the server with only `health_check` and zero external dependencies.
+```bash
+# 1. (Optional) Copy and customize environment variables
+cp .env.example .env
 
-| CLI Flag | Environment Variable | Default | Description |
+# 2. Build and launch PostgreSQL + go-mcp-starter
+docker compose up -d --build
+
+# 3. Verify server health (unauthenticated)
+curl -s http://127.0.0.1:8080/healthz
+# {"status":"ok","service":"go-mcp-starter","version":"0.1.0","timestamp":"..."}
+```
+
+Test an authenticated MCP JSON-RPC `tools/list` call against `/mcp`:
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/mcp \
+  -H "Authorization: Bearer demo-dev-token-change-me" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
+```
+
+Run a read-only SQL query against the seeded demo tables via `query_postgres`:
+
+```bash
+curl -sS -X POST http://127.0.0.1:8080/mcp \
+  -H "Authorization: Bearer demo-dev-token-change-me" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 2,
+    "method": "tools/call",
+    "params": {
+      "name": "query_postgres",
+      "arguments": {
+        "sql": "SELECT c.name, c.tier, COUNT(o.id) AS order_count, SUM(o.amount_cents) AS total_cents FROM customers c JOIN orders o ON o.customer_id = c.id GROUP BY c.id ORDER BY total_cents DESC",
+        "max_rows": 10
+      }
+    }
+  }'
+```
+
+Tear down the demo stack when finished:
+
+```bash
+docker compose down
+# Add -v to also remove the demo PostgreSQL volume: docker compose down -v
+```
+
+---
+
+## Connecting Cursor & Claude Desktop
+
+Ready-to-copy client configuration files are provided under [`examples/`](examples/):
+
+### Option A: Streamable HTTP (Recommended with Docker Compose / Remote Deployments)
+
+Copy [`examples/mcp.http.json`](examples/mcp.http.json) into Cursor (`.cursor/mcp.json` or global Cursor MCP settings) or your MCP HTTP client:
+
+```json
+{
+  "mcpServers": {
+    "go-mcp-starter-http": {
+      "type": "http",
+      "url": "http://127.0.0.1:8080/mcp",
+      "headers": {
+        "Authorization": "Bearer demo-dev-token-change-me"
+      }
+    }
+  }
+}
+```
+
+### Option B: Local Stdio Binary (Cursor & Claude Desktop)
+
+1. Build the local binary:
+   ```bash
+   make build
+   ```
+2. Copy [`examples/mcp.stdio.json`](examples/mcp.stdio.json) into Claude Desktop (`~/Library/Application Support/Claude/claude_desktop_config.json` on macOS or `%APPDATA%\Claude\claude_desktop_config.json` on Windows) or Cursor (`.cursor/mcp.json`) and update `"command"` to your absolute binary path:
+
+```json
+{
+  "mcpServers": {
+    "go-mcp-starter": {
+      "command": "/absolute/path/to/go-mcp-starter/bin/go-mcp-starter",
+      "args": [
+        "--transport",
+        "stdio"
+      ],
+      "env": {
+        "MCP_LOG_LEVEL": "info",
+        "MCP_POSTGRES_DSN": "postgres://mcp_readonly:mcp_readonly_pass@127.0.0.1:5432/demo_shop?sslmode=disable",
+        "MCP_PG_MAX_ROWS": "100",
+        "MCP_PG_QUERY_TIMEOUT": "5s",
+        "MCP_ALLOWED_HOSTS": "api.github.com,httpbin.org",
+        "MCP_HTTP_TIMEOUT": "10s",
+        "MCP_HTTP_MAX_BODY_BYTES": "1048576"
+      }
+    }
+  }
+}
+```
+
+> **Tip**: Leaving `MCP_POSTGRES_DSN` and `MCP_ALLOWED_HOSTS` empty starts the server with zero external dependencies and registers only `health_check`.
+
+---
+
+## Configuration Reference
+
+Configuration precedence is strictly deterministic: **CLI flags > Environment variables > Built-in defaults**.
+
+| Environment Variable | CLI Flag | Default | Description |
 | --- | --- | --- | --- |
-| `--transport` | `MCP_TRANSPORT` | `stdio` | Transport mode: `stdio` or `http` |
-| `--addr` | `MCP_ADDR` | `:8080` | Listen address when running in `http` mode |
-| `--auth-token` | `MCP_AUTH_TOKEN` | *(empty)* | Optional Bearer token required on `/mcp` in `http` mode |
-| `--stateless` | `MCP_STATELESS` | `true` | Run Streamable HTTP in stateless mode for horizontal scaling |
-| `--log-level` | `MCP_LOG_LEVEL` | `info` | Structured log level on `stderr`: `debug`, `info`, `warn`, `error` |
-| `--postgres-dsn` | `MCP_POSTGRES_DSN` | *(empty)* | Optional PostgreSQL DSN; registers `query_postgres` when non-empty |
-| `--pg-max-rows` | `MCP_PG_MAX_ROWS` | `100` | Maximum rows returned by `query_postgres` (`1`–`1000`) |
-| `--pg-query-timeout` | `MCP_PG_QUERY_TIMEOUT` | `5s` | Execution timeout for `query_postgres` queries |
-| `--allowed-hosts` | `MCP_ALLOWED_HOSTS` | *(empty)* | Optional comma-separated host allowlist (e.g., `api.github.com,httpbin.org`); registers `call_rest_api` when non-empty |
-| `--http-timeout` | `MCP_HTTP_TIMEOUT` | `10s` | Total request timeout for `call_rest_api` |
-| `--http-max-body-bytes` | `MCP_HTTP_MAX_BODY_BYTES` | `1048576` | Maximum response body size in bytes read by `call_rest_api` (default 1 MiB) |
+| `MCP_TRANSPORT` | `--transport` | `stdio` | Transport mode: `stdio` or `http` |
+| `MCP_ADDR` | `--addr` | `:8080` | TCP listen address when `MCP_TRANSPORT=http` |
+| `MCP_AUTH_TOKEN` | `--auth-token` | *(empty)* | Optional Bearer token required for `/mcp` requests in `http` mode |
+| `MCP_STATELESS` | `--stateless` | `true` | Run Streamable HTTP in stateless mode for horizontal container scaling |
+| `MCP_LOG_LEVEL` | `--log-level` | `info` | Structured JSON log level on `stderr`: `debug`, `info`, `warn`, `error` |
+| `MCP_POSTGRES_DSN` | `--postgres-dsn` | *(empty)* | PostgreSQL connection string; enables `query_postgres` when non-empty |
+| `MCP_PG_MAX_ROWS` | `--pg-max-rows` | `100` | Maximum rows returned by `query_postgres` (`1`–`1000`) |
+| `MCP_PG_QUERY_TIMEOUT` | `--pg-query-timeout` | `5s` | Execution timeout for `query_postgres` queries |
+| `MCP_ALLOWED_HOSTS` | `--allowed-hosts` | *(empty)* | Comma-separated bare hosts or `host:port` allowlist (e.g., `api.github.com,httpbin.org`); enables `call_rest_api` when non-empty |
+| `MCP_HTTP_TIMEOUT` | `--http-timeout` | `10s` | Total request timeout for `call_rest_api` |
+| `MCP_HTTP_MAX_BODY_BYTES` | `--http-max-body-bytes` | `1048576` | Maximum response body size in bytes read by `call_rest_api` (1 MiB) |
+
+Docker Compose also reads `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, and `MCP_PORT` from `.env` (see [`.env.example`](.env.example)).
+
+---
 
 ## Built-in Tools
 
-### 1. `health_check` (Always Registered)
+### 1. `health_check` *(always registered)*
 
-Returns server liveness metadata (`status`, `service`, `version`, UTC RFC3339 `timestamp`, and optional `echo`).
+Verifies server liveness and returns structured metadata (`status`, `service`, `version`, UTC RFC3339 `timestamp`, and optional `echo`).
 
-### 2. `query_postgres` (Enabled via `MCP_POSTGRES_DSN`)
+### 2. `query_postgres` *(enabled via `MCP_POSTGRES_DSN`)*
 
-Executes read-only PostgreSQL queries with three independent safety layers:
-
-- **Lexical SQL Validation**: Strips `--` line comments and nested `/* ... */` block comments while respecting string literals (`'...'`, `E'...'`, `$$...$$`) and double-quoted identifiers. Rejects multi-statement semicolon chaining, restricts statements to `SELECT`, `WITH ... SELECT`, or `EXPLAIN`, and blocks all write/DDL/DCL keywords (`INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `CREATE`, `TRUNCATE`, `GRANT`, `REVOKE`, `COPY`, `CALL`, `DO`, `MERGE`, `INTO`) anywhere in the query—including inside CTEs such as `WITH x AS (DELETE ...)`.
-- **Database Transaction Read-Only Enforcement**: Every query runs inside `sql.TxOptions{ReadOnly: true}` and is rolled back on exit.
-- **Timeout & Row Cap**: Enforces `context.WithTimeout` (`MCP_PG_QUERY_TIMEOUT`) and truncates results beyond `MCP_PG_MAX_ROWS` (or a smaller per-call `max_rows`), setting `truncated: true`.
-
-Example `tools/call` arguments:
+Executes read-only SQL queries and returns structured columns, rows, row count, truncation flag, and execution duration.
 
 ```json
+// Arguments
 {
-  "sql": "WITH recent AS (SELECT id, email, created_at FROM users ORDER BY id DESC) SELECT * FROM recent",
-  "max_rows": 50
+  "sql": "SELECT id, name, tier FROM customers WHERE tier = 'enterprise' ORDER BY id",
+  "max_rows": 25
 }
-```
 
-Example structured JSON response:
-
-```json
+// Structured Output
 {
-  "columns": ["id", "email", "created_at"],
+  "columns": ["id", "name", "tier"],
   "rows": [
-    {
-      "id": 42,
-      "email": "alice@example.com",
-      "created_at": "2026-12-29T08:00:00Z"
-    }
+    { "id": 1, "name": "Alice Chen", "tier": "enterprise" },
+    { "id": 3, "name": "Carol Okafor", "tier": "enterprise" }
   ],
-  "row_count": 1,
+  "row_count": 2,
   "truncated": false,
-  "duration_ms": 4
+  "duration_ms": 3
 }
 ```
 
-### 3. `call_rest_api` (Enabled via `MCP_ALLOWED_HOSTS`)
+### 3. `call_rest_api` *(enabled via `MCP_ALLOWED_HOSTS`)*
 
-Proxies HTTP(S) REST API requests (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`; defaults to `GET`) with strict production safeguards:
-
-- **Strict Scheme & Host Allowlist**: Only `http` and `https` URLs without userinfo are accepted; the target host must strictly match `MCP_ALLOWED_HOSTS` (case-insensitive).
-- **Anti-SSRF `DialContext` & Redirect Validation**: Disables environment proxies, resolves target IPs in a custom `DialContext`, blocks private, loopback, link-local, unspecified, multicast, CGNAT, NAT64, and IPv4-mapped private IPv6 addresses (`127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `100.64.0.0/10`, `::1`, `fc00::/7`, `fe80::/10`, etc.), dials the validated IP directly to prevent DNS rebinding, and re-validates every HTTP redirect target against the scheme and host allowlist.
-- **Timeout, OOM Protection & GET Retry**: Enforces `MCP_HTTP_TIMEOUT`, caps response body reads with `io.LimitReader` (`MCP_HTTP_MAX_BODY_BYTES`, setting `truncated: true` when exceeded), and retries `GET` requests once after a short backoff on transient network errors or `502`/`503`/`504` responses.
-
-Example `tools/call` arguments:
+Proxies `GET`, `POST`, `PUT`, `PATCH`, or `DELETE` requests strictly to allowlisted external hosts.
 
 ```json
+// Arguments
 {
   "method": "GET",
   "url": "https://api.github.com/repos/modelcontextprotocol/go-sdk",
@@ -125,11 +251,8 @@ Example `tools/call` arguments:
     "User-Agent": "go-mcp-starter"
   }
 }
-```
 
-Example structured JSON response:
-
-```json
+// Structured Output
 {
   "status_code": 200,
   "content_type": "application/json; charset=utf-8",
@@ -139,98 +262,103 @@ Example structured JSON response:
 }
 ```
 
-## Local Usage
+---
 
-### 1. Run in Stdio Mode (Default, Zero External Dependencies)
+## Security Design
 
-```bash
-go run ./cmd/server
-```
+1. **Authentication & Transport Hygiene**
+   - `/mcp` Bearer validation uses `crypto/subtle.ConstantTimeCompare` to eliminate timing side channels.
+   - `GET /healthz` stays unauthenticated for Kubernetes/Docker probes while exposing only non-sensitive liveness metadata.
+   - `ReadHeaderTimeout` (10s) and `IdleTimeout` (120s) mitigate slowloris/idle-socket exhaustion while keeping `WriteTimeout` unset so long-lived SSE streams are not terminated prematurely.
+2. **Panic Safety & Secret-Free Observability**
+   - All logs are JSON-formatted via `log/slog` and written exclusively to `stderr` so Stdio JSON-RPC frames on `stdout` are never corrupted.
+   - `RequestLoggingMiddleware` never logs request headers (`Authorization`, `Cookie`, `X-API-Key`), query parameters, or bodies.
+   - `RecoveryMiddleware` logs full stack traces only to `stderr` and returns a generic `{"error":"internal server error"}` HTTP 500 payload to clients.
+3. **PostgreSQL Read-Only Defense-in-Depth (`query_postgres`)**
+   - **Layer 1 — Lexical SQL Validator**: Strips `--` line comments and nested `/* ... */` block comments while respecting `'...'`, `E'...'`, `$$...$$` dollar-quoted literals, and `"..."` identifiers; rejects multi-statement semicolon chaining; allows only `SELECT`, `WITH ... SELECT`, or `EXPLAIN`; blocks write/DDL/DCL keywords (`INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `CREATE`, `TRUNCATE`, `GRANT`, `REVOKE`, `COPY`, `CALL`, `DO`, `MERGE`, `INTO`) anywhere in the statement, including writable CTEs.
+   - **Layer 2 — Read-Only Transaction**: Executes every query inside `sql.TxOptions{ReadOnly: true}` and rolls back on completion.
+   - **Layer 3 — Resource Caps**: Enforces `context.WithTimeout` (`MCP_PG_QUERY_TIMEOUT`) and caps scanned rows (`MCP_PG_MAX_ROWS`).
+   - **Layer 4 — Database Role Isolation**: The included `examples/init.sql` provisions a dedicated `mcp_readonly` role with `SELECT`-only privileges.
+4. **Anti-SSRF Protection (`call_rest_api`)**
+   - Accepts only `http` and `https` schemes without URL userinfo and strictly enforces `MCP_ALLOWED_HOSTS` (and forbids `Host` header overrides).
+   - Disables environment HTTP proxies (`Proxy: nil`) so proxy settings cannot bypass SSRF checks.
+   - Custom `DialContext` resolves DNS, rejects loopback, RFC1918 private, link-local (`169.254.0.0/16` cloud metadata), CGNAT (`100.64.0.0/10`), NAT64 (`64:ff9b::/96`), IPv4-mapped private IPv6, multicast, unspecified, and reserved ranges, and dials the validated IP directly to mitigate DNS rebinding.
+   - Re-validates every HTTP redirect target against the scheme and host allowlist (capped at 10 redirects).
+   - Caps response reads via `io.LimitReader` (`MCP_HTTP_MAX_BODY_BYTES`) to prevent OOM and retries `GET` requests at most once on transient network errors or `502`/`503`/`504`.
+5. **Hardened Container Runtime**
+   - Multi-stage `Dockerfile` builds a static `CGO_ENABLED=0` binary (`-trimpath -ldflags="-s -w"`) and runs it on `alpine:3.21` under a dedicated non-root user (`10001:10001`).
+   - `docker-compose.yml` further applies `read_only: true`, `cap_drop: [ALL]`, and `no-new-privileges:true`, binding the demo port to `127.0.0.1`.
 
-Enable `query_postgres` and `call_rest_api`:
+---
 
-```bash
-MCP_POSTGRES_DSN="postgres://readonly_user:secret@127.0.0.1:5432/app?sslmode=disable" \
-MCP_PG_MAX_ROWS=100 \
-MCP_PG_QUERY_TIMEOUT=5s \
-MCP_ALLOWED_HOSTS="api.github.com,httpbin.org" \
-MCP_HTTP_TIMEOUT=10s \
-MCP_HTTP_MAX_BODY_BYTES=1048576 \
-go run ./cmd/server
-```
+## Local Development & Testing
 
-### 2. Run in Streamable HTTP Mode
+### Prerequisites
 
-Start with Bearer Token authentication (recommended for shared or production environments):
+- Go **1.26+** (or Go 1.24+ if adjusting `go.mod`)
+- Docker & Docker Compose *(optional, for containerized demo)*
 
-```bash
-MCP_TRANSPORT=http \
-MCP_ADDR=:8080 \
-MCP_AUTH_TOKEN=replace-with-strong-secret \
-MCP_ALLOWED_HOSTS="api.github.com,httpbin.org" \
-go run ./cmd/server
-```
-
-Or pass configuration via CLI flags (overrides environment variables):
-
-```bash
-go run ./cmd/server \
-  --transport http \
-  --addr :8080 \
-  --auth-token replace-with-strong-secret \
-  --stateless=true \
-  --allowed-hosts api.github.com,httpbin.org
-```
-
-Verify the unauthenticated health probe:
+### Common Commands (`Makefile`)
 
 ```bash
-curl -s http://127.0.0.1:8080/healthz
+make help          # List all available targets
+make vet           # Run go vet ./...
+make test          # Run go test -v -race ./...
+make build         # Build binary to bin/go-mcp-starter
+make run-stdio     # Run locally in Stdio mode
+make run-http      # Run locally in Streamable HTTP mode (:8080)
+make docker-build  # Build the production multi-stage Docker image
+make up            # Start PostgreSQL + HTTP MCP server via Docker Compose
+make down          # Stop Docker Compose stack
+make clean         # Remove bin/ build artifacts
 ```
 
-### Build
-
-```bash
-go build -o bin/go-mcp-starter ./cmd/server
-```
-
-### Verify & Test
+### Direct Go Commands
 
 ```bash
 go vet ./...
 go test -v -race ./...
+go build -o bin/go-mcp-starter ./cmd/server
 ```
 
-## Example MCP Client Configurations
+All unit and end-to-end tests run completely offline without requiring a live PostgreSQL instance or external network access.
 
-### Stdio Client
+---
 
-```json
-{
-  "mcpServers": {
-    "go-mcp-starter": {
-      "command": "/path/to/go-mcp-starter",
-      "env": {
-        "MCP_LOG_LEVEL": "info",
-        "MCP_ALLOWED_HOSTS": "api.github.com,httpbin.org"
-      }
-    }
-  }
-}
-```
+## Project Layout
 
-### Streamable HTTP Client (with Bearer Token)
-
-```json
-{
-  "mcpServers": {
-    "go-mcp-starter-http": {
-      "type": "http",
-      "url": "http://127.0.0.1:8080/mcp",
-      "headers": {
-        "Authorization": "Bearer replace-with-strong-secret"
-      }
-    }
-  }
-}
+```text
+.
+├── cmd/
+│   └── server/
+│       └── main.go                  # CLI entrypoint, resource lifecycle, signal handling
+├── internal/
+│   ├── config/
+│   │   ├── config.go                # Unified CLI flag & env configuration loader
+│   │   └── config_test.go           # Precedence & validation tests
+│   ├── server/
+│   │   ├── server.go                # MCP server setup & conditional tool registration
+│   │   └── server_test.go           # In-memory MCP client/server integration tests
+│   ├── tools/
+│   │   ├── postgres.go              # Multi-layer read-only PostgreSQL query tool
+│   │   ├── postgres_test.go         # SQL guard, ReadOnly tx, truncation & timeout tests
+│   │   ├── rest.go                  # Allowlisted anti-SSRF REST API proxy tool
+│   │   └── rest_test.go             # Allowlist, SSRF, redirect, cap, retry & timeout tests
+│   └── transport/
+│       ├── auth.go                  # Constant-time Bearer token middleware
+│       ├── auth_test.go             # Auth middleware tests
+│       ├── middleware.go            # Panic recovery & secret-safe request logging middleware
+│       ├── middleware_test.go       # Panic recovery, log redaction & SSE flusher tests
+│       ├── http.go                  # Streamable HTTP handler, /healthz & graceful server
+│       └── http_test.go             # HTTP unit & Streamable HTTP E2E tests
+├── examples/
+│   ├── init.sql                     # Demo customers/orders schema, seed data & mcp_readonly role
+│   ├── mcp.http.json                # Copy-paste Cursor / HTTP MCP client config
+│   └── mcp.stdio.json               # Copy-paste Cursor / Claude Desktop Stdio config
+├── Dockerfile                       # Multi-stage static Go build on non-root Alpine + HEALTHCHECK
+├── .dockerignore                    # Minimal Docker build context rules
+├── docker-compose.yml               # One-command PostgreSQL + HTTP MCP server demo stack
+├── .env.example                     # Documented environment variable template
+├── Makefile                         # Build, test, vet & Docker Compose developer workflows
+└── README.md
 ```
