@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
+	"fmt"
 	"log"
 	"log/slog"
 	"os"
@@ -12,7 +14,9 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/wuzixian/go-mcp-starter/internal/config"
 	"github.com/wuzixian/go-mcp-starter/internal/server"
+	"github.com/wuzixian/go-mcp-starter/internal/transport"
 )
 
 // version can be overridden at build time via -ldflags "-X main.version=x.y.z".
@@ -21,7 +25,17 @@ var version = server.DefaultVersion
 func main() {
 	// Stdio transport owns stdout for JSON-RPC frames; all logs must go to stderr.
 	log.SetOutput(os.Stderr)
-	logger := newStderrLogger(os.Getenv("MCP_LOG_LEVEL"))
+
+	cfg, err := config.LoadFromOS()
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
+		_, _ = fmt.Fprintf(os.Stderr, "configuration error: %v\n", err)
+		os.Exit(1)
+	}
+
+	logger := newStderrLogger(cfg.LogLevel)
 	slog.SetDefault(logger)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -33,25 +47,47 @@ func main() {
 		Logger:  logger,
 	})
 
-	logger.Info("starting MCP server",
-		slog.String("service", server.DefaultServiceName),
-		slog.String("version", version),
-		slog.String("transport", "stdio"),
-	)
+	switch cfg.Transport {
+	case config.TransportStdio:
+		logger.Info("starting MCP server",
+			slog.String("service", server.DefaultServiceName),
+			slog.String("version", version),
+			slog.String("transport", config.TransportStdio),
+		)
 
-	err := srv.Run(ctx, &mcp.StdioTransport{})
-	switch {
-	case err == nil, errors.Is(err, context.Canceled), errors.Is(err, mcp.ErrConnectionClosed):
-		logger.Info("MCP server stopped cleanly")
+		err = srv.Run(ctx, &mcp.StdioTransport{})
+		switch {
+		case err == nil, errors.Is(err, context.Canceled), errors.Is(err, mcp.ErrConnectionClosed):
+			logger.Info("MCP server stopped cleanly")
+		default:
+			logger.Error("MCP server exited with error", slog.Any("error", err))
+			os.Exit(1)
+		}
+
+	case config.TransportHTTP:
+		err = transport.ServeHTTP(ctx, srv.MCPServer(), transport.HTTPOptions{
+			Addr:        cfg.Addr,
+			ServiceName: server.DefaultServiceName,
+			Version:     version,
+			AuthToken:   cfg.AuthToken,
+			Stateless:   cfg.Stateless,
+			Logger:      logger,
+		})
+		if err != nil {
+			logger.Error("MCP HTTP server exited with error", slog.Any("error", err))
+			os.Exit(1)
+		}
+		logger.Info("MCP HTTP server stopped cleanly")
+
 	default:
-		logger.Error("MCP server exited with error", slog.Any("error", err))
+		logger.Error("unsupported transport", slog.String("transport", cfg.Transport))
 		os.Exit(1)
 	}
 }
 
-func newStderrLogger(levelEnv string) *slog.Logger {
+func newStderrLogger(levelName string) *slog.Logger {
 	level := slog.LevelInfo
-	switch strings.ToLower(strings.TrimSpace(levelEnv)) {
+	switch strings.ToLower(strings.TrimSpace(levelName)) {
 	case "debug":
 		level = slog.LevelDebug
 	case "warn", "warning":
