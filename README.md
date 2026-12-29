@@ -1,5 +1,7 @@
 # go-mcp-starter
 
+**English** | [简体中文](README_ZH.md)
+
 **Production-Ready Go Model Context Protocol (MCP) Server Starter** built on the official [`github.com/modelcontextprotocol/go-sdk`](https://github.com/modelcontextprotocol/go-sdk).
 
 > Ship secure, observable, horizontally scalable Go MCP servers out of the box—complete with dual transports (Stdio & Streamable HTTP), constant-time Bearer auth, panic recovery, secret-safe structured logging, multi-layer read-only PostgreSQL querying, anti-SSRF REST proxying, and a 30-second Docker Compose demo stack.
@@ -460,5 +462,6 @@ All unit and end-to-end tests run completely offline without requiring a live Po
 ├── docker-compose.yml               # One-command PostgreSQL + HTTP MCP server demo stack
 ├── .env.example                     # Documented environment variable template
 ├── Makefile                         # Build, test, vet & Docker Compose developer workflows
-└── README.md
+├── README.md
+└── README_ZH.md
 ```
