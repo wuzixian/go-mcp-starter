@@ -62,10 +62,11 @@ func run() int {
 		}()
 
 		pgCfg = &tools.PostgresConfig{
-			DB:           tools.NewSQLDBAdapter(db),
-			MaxRows:      cfg.PGMaxRows,
-			QueryTimeout: cfg.PGQueryTimeout,
-			Logger:       logger,
+			DB:             tools.NewSQLDBAdapter(db),
+			MaxRows:        cfg.PGMaxRows,
+			MaxResultBytes: cfg.PGMaxResultBytes,
+			QueryTimeout:   cfg.PGQueryTimeout,
+			Logger:         logger,
 		}
 	}
 

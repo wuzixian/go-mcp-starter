@@ -208,6 +208,8 @@ func TestRestToolAllowlistAllowAndDeny(t *testing.T) {
 			{"Content-Length override", map[string]string{"Content-Length": "0"}, "Content-Length"},
 			{"Transfer-Encoding override", map[string]string{"Transfer-Encoding": "chunked"}, "Transfer-Encoding"},
 			{"CRLF in header value", map[string]string{"X-Test": "ok\r\nEvil: 1"}, "control characters"},
+			{"DEL control char in header value", map[string]string{"X-Test": "ok\x7fval"}, "control characters"},
+			{"BEL control char in header value", map[string]string{"X-Test": "ok\x07val"}, "control characters"},
 			{"invalid header name", map[string]string{"Bad Header": "v"}, "invalid header name"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {

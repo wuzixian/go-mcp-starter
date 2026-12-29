@@ -112,19 +112,29 @@ func NewHTTPHandler(mcpServer *mcp.Server, opts HTTPOptions) http.Handler {
 	return RequestLoggingMiddleware(cfg.Logger, RecoveryMiddleware(cfg.Logger, mux))
 }
 
-// NewHTTPServer builds an *http.Server with safe timeouts and structured error logging.
-// WriteTimeout is intentionally left unset so long-lived Streamable HTTP SSE responses
-// are not prematurely terminated.
+// NewHTTPServer builds an *http.Server with safe timeouts, structured error
+// logging, and an on-shutdown hook closing active MCP sessions for stateful SSE.
+// WriteTimeout stays unset so streaming SSE responses are not cut off early.
 func NewHTTPServer(mcpServer *mcp.Server, opts HTTPOptions) *http.Server {
 	cfg := opts.withDefaults()
 
-	return &http.Server{
+	httpSrv := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           NewHTTPHandler(mcpServer, cfg),
 		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
 		IdleTimeout:       cfg.IdleTimeout,
 		ErrorLog:          slog.NewLogLogger(cfg.Logger.Handler(), slog.LevelError),
 	}
+	if mcpServer != nil {
+		// Close active MCP sessions on shutdown so hanging stateful SSE GET
+		// requests terminate cleanly instead of blocking until ShutdownTimeout.
+		httpSrv.RegisterOnShutdown(func() {
+			for session := range mcpServer.Sessions() {
+				_ = session.Close()
+			}
+		})
+	}
+	return httpSrv
 }
 
 // ServeHTTP listens on opts.Addr and serves MCP over Streamable HTTP until ctx is

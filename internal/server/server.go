@@ -177,11 +177,13 @@ func (s *Server) registerTools() {
 		if pgCfg.Logger == nil {
 			pgCfg.Logger = s.cfg.Logger
 		}
-		tools.RegisterPostgresTool(s.mcp, pgCfg)
+		pgTool := tools.RegisterPostgresTool(s.mcp, pgCfg)
+		effective := pgTool.Config()
 		s.cfg.Logger.Info("registered MCP tool",
 			slog.String("tool", tools.QueryPostgresToolName),
-			slog.Int("max_rows", pgCfg.MaxRows),
-			slog.Duration("query_timeout", pgCfg.QueryTimeout),
+			slog.Int("max_rows", effective.MaxRows),
+			slog.Int64("max_result_bytes", effective.MaxResultBytes),
+			slog.Duration("query_timeout", effective.QueryTimeout),
 		)
 	}
 
@@ -191,11 +193,12 @@ func (s *Server) registerTools() {
 			restCfg.Logger = s.cfg.Logger
 		}
 		s.restTool = tools.RegisterRestTool(s.mcp, restCfg)
+		effective := s.restTool.Config()
 		s.cfg.Logger.Info("registered MCP tool",
 			slog.String("tool", tools.CallRESTAPIToolName),
-			slog.Int("allowed_hosts_count", len(restCfg.AllowedHosts)),
-			slog.Duration("timeout", restCfg.Timeout),
-			slog.Int64("max_body_bytes", restCfg.MaxBodyBytes),
+			slog.Int("allowed_hosts_count", len(effective.AllowedHosts)),
+			slog.Duration("timeout", effective.Timeout),
+			slog.Int64("max_body_bytes", effective.MaxBodyBytes),
 		)
 	}
 }

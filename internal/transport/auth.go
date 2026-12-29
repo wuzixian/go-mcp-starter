@@ -8,15 +8,13 @@ import (
 )
 
 const (
-	bearerPrefix          = "Bearer "
+	bearerScheme          = "Bearer"
 	unauthorizedJSONError = "{\"error\":\"unauthorized\"}\n"
 )
 
-// BearerAuthMiddleware protects next with strict "Authorization: Bearer <token>"
-// validation using constant-time SHA-256 digest comparison to prevent both value
-// and length timing side channels.
-//
-// When token is empty, authentication is disabled and requests pass through directly.
+// BearerAuthMiddleware validates RFC 9110 case-insensitive "Bearer" tokens
+// via constant-time SHA-256 digest comparison and rejects duplicate Authorization
+// headers. When token is empty, requests pass through directly.
 func BearerAuthMiddleware(token string, next http.Handler) http.Handler {
 	if token == "" {
 		return next
@@ -29,8 +27,8 @@ func BearerAuthMiddleware(token string, next http.Handler) http.Handler {
 			writeUnauthorized(w)
 			return
 		}
-		provided, ok := strings.CutPrefix(authHeaders[0], bearerPrefix)
-		if !ok || provided == "" {
+		provided, ok := extractBearerToken(authHeaders[0])
+		if !ok {
 			writeUnauthorized(w)
 			return
 		}
@@ -41,6 +39,16 @@ func BearerAuthMiddleware(token string, next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// extractBearerToken matches an RFC 9110 case-insensitive "Bearer" scheme
+// followed by a single ASCII space and a non-empty token.
+func extractBearerToken(header string) (string, bool) {
+	const schemeLen = len(bearerScheme)
+	if len(header) <= schemeLen+1 || header[schemeLen] != ' ' || !strings.EqualFold(header[:schemeLen], bearerScheme) {
+		return "", false
+	}
+	return header[schemeLen+1:], true
 }
 
 func writeUnauthorized(w http.ResponseWriter) {

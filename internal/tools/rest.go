@@ -193,6 +193,11 @@ func NewRestTool(cfg RestConfig) *RestTool {
 	return r
 }
 
+// Config returns the normalized effective configuration for this tool.
+func (r *RestTool) Config() RestConfig {
+	return r.cfg
+}
+
 // Close releases idle HTTP connections held by the underlying transport.
 func (r *RestTool) Close() {
 	if r != nil && r.client != nil {
@@ -608,7 +613,7 @@ func validateRequestHeaders(headers map[string]string) error {
 		if !isValidHeaderName(trimmed) {
 			return fmt.Errorf("invalid header name %q", trimmed)
 		}
-		if strings.ContainsAny(v, "\r\n\x00") {
+		if hasForbiddenHeaderValueCtl(v) {
 			return fmt.Errorf("header %q value contains forbidden control characters", trimmed)
 		}
 		if strings.EqualFold(trimmed, "Host") {
@@ -637,6 +642,17 @@ func isValidHeaderName(name string) bool {
 		}
 	}
 	return len(name) > 0
+}
+
+// hasForbiddenHeaderValueCtl rejects ASCII CTL bytes other than HTAB per RFC 9110 Section 5.5.
+func hasForbiddenHeaderValueCtl(v string) bool {
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if (c < 0x20 && c != '\t') || c == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 func isRetryableStatus(statusCode int) bool {

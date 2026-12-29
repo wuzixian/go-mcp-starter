@@ -52,6 +52,9 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.PGMaxRows != config.DefaultPGMaxRows {
 		t.Errorf("PGMaxRows = %d, want %d", cfg.PGMaxRows, config.DefaultPGMaxRows)
 	}
+	if cfg.PGMaxResultBytes != config.DefaultPGMaxResultBytes {
+		t.Errorf("PGMaxResultBytes = %d, want %d", cfg.PGMaxResultBytes, config.DefaultPGMaxResultBytes)
+	}
 	if cfg.PGQueryTimeout != config.DefaultPGQueryTimeout {
 		t.Errorf("PGQueryTimeout = %v, want %v", cfg.PGQueryTimeout, config.DefaultPGQueryTimeout)
 	}
@@ -75,6 +78,7 @@ func TestLoadFromEnvironment(t *testing.T) {
 		config.EnvLogLevel:         "DEBUG",
 		config.EnvPostgresDSN:      "postgres://user:pass@localhost:5432/app?sslmode=disable",
 		config.EnvPGMaxRows:        "250",
+		config.EnvPGMaxResultBytes: "2097152",
 		config.EnvPGQueryTimeout:   "12s",
 		config.EnvAllowedHosts:     "API.GITHUB.COM, httpbin.org, api.github.com, example.com:8443",
 		config.EnvHTTPTimeout:      "15s",
@@ -110,6 +114,9 @@ func TestLoadFromEnvironment(t *testing.T) {
 	if cfg.PGMaxRows != 250 {
 		t.Errorf("PGMaxRows = %d, want 250", cfg.PGMaxRows)
 	}
+	if cfg.PGMaxResultBytes != 2097152 {
+		t.Errorf("PGMaxResultBytes = %d, want 2097152", cfg.PGMaxResultBytes)
+	}
 	if cfg.PGQueryTimeout != 12*time.Second {
 		t.Errorf("PGQueryTimeout = %v, want 12s", cfg.PGQueryTimeout)
 	}
@@ -134,6 +141,7 @@ func TestLoadFlagsOverrideEnvironment(t *testing.T) {
 		config.EnvLogLevel:         "error",
 		config.EnvPostgresDSN:      "postgres://env/db",
 		config.EnvPGMaxRows:        "not-an-int",
+		config.EnvPGMaxResultBytes: "not-an-int64",
 		config.EnvPGQueryTimeout:   "not-a-duration",
 		config.EnvAllowedHosts:     "https://invalid-env-host",
 		config.EnvHTTPTimeout:      "bad-dur",
@@ -148,6 +156,7 @@ func TestLoadFlagsOverrideEnvironment(t *testing.T) {
 		"--log-level", "warn",
 		"--postgres-dsn=",
 		"--pg-max-rows", "50",
+		"--pg-max-result-bytes", "1048576",
 		"--pg-query-timeout", "3s",
 		"--allowed-hosts", "httpbin.org",
 		"--http-timeout", "8s",
@@ -179,6 +188,9 @@ func TestLoadFlagsOverrideEnvironment(t *testing.T) {
 	}
 	if cfg.PGMaxRows != 50 {
 		t.Errorf("PGMaxRows = %d, want 50", cfg.PGMaxRows)
+	}
+	if cfg.PGMaxResultBytes != 1048576 {
+		t.Errorf("PGMaxResultBytes = %d, want 1048576", cfg.PGMaxResultBytes)
 	}
 	if cfg.PGQueryTimeout != 3*time.Second {
 		t.Errorf("PGQueryTimeout = %v, want 3s", cfg.PGQueryTimeout)
@@ -285,6 +297,21 @@ func TestLoadValidationErrors(t *testing.T) {
 			wantSub: config.EnvPGMaxRows,
 		},
 		{
+			name:    "pg-max-result-bytes zero",
+			args:    []string{"--pg-max-result-bytes", "0"},
+			wantSub: "invalid pg-max-result-bytes",
+		},
+		{
+			name:    "pg-max-result-bytes exceeds cap",
+			args:    []string{"--pg-max-result-bytes", "16777217"},
+			wantSub: "invalid pg-max-result-bytes",
+		},
+		{
+			name:    "pg-max-result-bytes invalid env",
+			env:     map[string]string{config.EnvPGMaxResultBytes: "4MiB"},
+			wantSub: config.EnvPGMaxResultBytes,
+		},
+		{
 			name:    "pg-query-timeout non-positive",
 			args:    []string{"--pg-query-timeout", "0s"},
 			wantSub: "invalid pg-query-timeout",
@@ -384,7 +411,7 @@ func TestLoadHelpWritesToProvidedOutput(t *testing.T) {
 	usage := out.String()
 	for _, flagName := range []string{
 		"transport", "addr", "auth-token", "stateless", "log-level",
-		"postgres-dsn", "pg-max-rows", "pg-query-timeout",
+		"postgres-dsn", "pg-max-rows", "pg-max-result-bytes", "pg-query-timeout",
 		"allowed-hosts", "http-timeout", "http-max-body-bytes",
 	} {
 		if !strings.Contains(usage, flagName) {

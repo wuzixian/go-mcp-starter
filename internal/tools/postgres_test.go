@@ -69,6 +69,7 @@ func (r *mockSQLRows) Close() error {
 
 type mockSQLTx struct {
 	queryFn    func(ctx context.Context, query string, args ...any) (tools.SQLRows, error)
+	onRollback func()
 	lastQuery  string
 	rolledBack bool
 }
@@ -80,6 +81,9 @@ func (tx *mockSQLTx) QueryContext(ctx context.Context, query string, args ...any
 
 func (tx *mockSQLTx) Rollback() error {
 	tx.rolledBack = true
+	if tx.onRollback != nil {
+		tx.onRollback()
+	}
 	return nil
 }
 
@@ -572,23 +576,33 @@ func TestPostgresToolRowTruncation(t *testing.T) {
 		}
 	})
 
-	t.Run("cancels query context before rows.Close when truncated", func(t *testing.T) {
+	t.Run("cancels query context before rows.Close while keeping txCtx alive for Rollback", func(t *testing.T) {
 		var (
-			closeCalled   bool
-			ctxErrAtClose error
+			closeCalled        bool
+			rollbackCalled     bool
+			queryCtxAtClose    error
+			txCtxAtClose       error
+			txCtxAtRollback    error
+			closeBeforeRollbak bool
 		)
 
 		pgTool := tools.NewPostgresTool(tools.PostgresConfig{
 			DB: &mockSQLDB{
-				beginFn: func(_ context.Context, _ *sql.TxOptions) (tools.SQLReadOnlyTx, error) {
+				beginFn: func(txCtx context.Context, _ *sql.TxOptions) (tools.SQLReadOnlyTx, error) {
 					return &mockSQLTx{
+						onRollback: func() {
+							rollbackCalled = true
+							txCtxAtRollback = txCtx.Err()
+							closeBeforeRollbak = closeCalled
+						},
 						queryFn: func(queryCtx context.Context, _ string, _ ...any) (tools.SQLRows, error) {
 							return &mockSQLRows{
 								cols: []string{"n"},
 								data: [][]any{{1}, {2}, {3}, {4}},
 								onClose: func() {
 									closeCalled = true
-									ctxErrAtClose = queryCtx.Err()
+									queryCtxAtClose = queryCtx.Err()
+									txCtxAtClose = txCtx.Err()
 								},
 							}, nil
 						},
@@ -608,11 +622,231 @@ func TestPostgresToolRowTruncation(t *testing.T) {
 		if !out.Truncated || out.RowCount != 2 {
 			t.Fatalf("got RowCount=%d Truncated=%v, want 2/true", out.RowCount, out.Truncated)
 		}
-		if !closeCalled {
-			t.Fatal("expected rows.Close to be called")
+		if !closeCalled || !rollbackCalled {
+			t.Fatalf("closeCalled=%v rollbackCalled=%v, want both true", closeCalled, rollbackCalled)
 		}
-		if !errors.Is(ctxErrAtClose, context.Canceled) {
-			t.Fatalf("queryCtx.Err() inside rows.Close() = %v, want context.Canceled", ctxErrAtClose)
+		if !closeBeforeRollbak {
+			t.Fatal("expected rows.Close() to execute before tx.Rollback()")
+		}
+		if !errors.Is(queryCtxAtClose, context.Canceled) {
+			t.Fatalf("queryCtx.Err() inside rows.Close() = %v, want context.Canceled", queryCtxAtClose)
+		}
+		if txCtxAtClose != nil {
+			t.Fatalf("txCtx.Err() inside rows.Close() = %v, want nil", txCtxAtClose)
+		}
+		if txCtxAtRollback != nil {
+			t.Fatalf("txCtx.Err() inside tx.Rollback() = %v, want nil so rollback succeeds cleanly", txCtxAtRollback)
+		}
+	})
+
+	t.Run("does not mask rows.Err or scan error with early query cancel", func(t *testing.T) {
+		iterErr := errors.New("stream checksum failed")
+		var queryCtxAtClose error
+		var txCtxAtRollback error
+
+		pgTool := tools.NewPostgresTool(tools.PostgresConfig{
+			DB: &mockSQLDB{
+				beginFn: func(txCtx context.Context, _ *sql.TxOptions) (tools.SQLReadOnlyTx, error) {
+					return &mockSQLTx{
+						onRollback: func() { txCtxAtRollback = txCtx.Err() },
+						queryFn: func(queryCtx context.Context, _ string, _ ...any) (tools.SQLRows, error) {
+							return &mockSQLRows{
+								cols:    []string{"n"},
+								data:    [][]any{{1}, {2}, {3}},
+								iterErr: iterErr,
+								onClose: func() { queryCtxAtClose = queryCtx.Err() },
+							}, nil
+						},
+					}, nil
+				},
+			},
+			MaxRows:      2,
+			QueryTimeout: 5 * time.Second,
+		})
+
+		_, err := pgTool.Execute(context.Background(), tools.QueryPostgresInput{SQL: "SELECT n FROM t"})
+		if !errors.Is(err, iterErr) {
+			t.Fatalf("err = %v, want %v", err, iterErr)
+		}
+		if !errors.Is(queryCtxAtClose, context.Canceled) {
+			t.Fatalf("queryCtxAtClose = %v, want context.Canceled", queryCtxAtClose)
+		}
+		if txCtxAtRollback != nil {
+			t.Fatalf("txCtxAtRollback = %v, want nil", txCtxAtRollback)
+		}
+	})
+}
+
+func TestPostgresToolResultByteCap(t *testing.T) {
+	t.Run("truncates single oversized first row without OOM", func(t *testing.T) {
+		var queryCtxAtClose error
+		var txCtxAtRollback error
+
+		pgTool := tools.NewPostgresTool(tools.PostgresConfig{
+			DB: &mockSQLDB{
+				beginFn: func(txCtx context.Context, _ *sql.TxOptions) (tools.SQLReadOnlyTx, error) {
+					return &mockSQLTx{
+						onRollback: func() { txCtxAtRollback = txCtx.Err() },
+						queryFn: func(queryCtx context.Context, _ string, _ ...any) (tools.SQLRows, error) {
+							return &mockSQLRows{
+								cols: []string{"blob"},
+								data: [][]any{
+									{strings.Repeat("x", 1024)},
+									{"small"},
+								},
+								onClose: func() { queryCtxAtClose = queryCtx.Err() },
+							}, nil
+						},
+					}, nil
+				},
+			},
+			MaxRows:        10,
+			MaxResultBytes: 256,
+			QueryTimeout:   5 * time.Second,
+		})
+
+		out, err := pgTool.Execute(context.Background(), tools.QueryPostgresInput{SQL: "SELECT blob FROM docs"})
+		if err != nil {
+			t.Fatalf("Execute failed: %v", err)
+		}
+		if !out.Truncated || out.RowCount != 0 || len(out.Rows) != 0 {
+			t.Fatalf("got RowCount=%d len=%d Truncated=%v, want 0/0/true", out.RowCount, len(out.Rows), out.Truncated)
+		}
+		if !errors.Is(queryCtxAtClose, context.Canceled) {
+			t.Fatalf("queryCtxAtClose = %v, want context.Canceled", queryCtxAtClose)
+		}
+		if txCtxAtRollback != nil {
+			t.Fatalf("txCtxAtRollback = %v, want nil", txCtxAtRollback)
+		}
+	})
+
+	t.Run("truncates cumulatively across rows and accounts for non-UTF8 base64 expansion", func(t *testing.T) {
+		// 90 bytes of invalid UTF-8 expands to 120 base64 bytes (+ overhead) in JSON.
+		binaryPayload := bytes.Repeat([]byte{0xff, 0xfe, 0xfd}, 30)
+		pgTool := tools.NewPostgresTool(tools.PostgresConfig{
+			DB: &mockSQLDB{
+				beginFn: func(_ context.Context, _ *sql.TxOptions) (tools.SQLReadOnlyTx, error) {
+					return &mockSQLTx{
+						queryFn: func(_ context.Context, _ string, _ ...any) (tools.SQLRows, error) {
+							return &mockSQLRows{
+								cols: []string{"bin"},
+								data: [][]any{
+									{binaryPayload},
+									{binaryPayload},
+									{binaryPayload},
+								},
+							}, nil
+						},
+					}, nil
+				},
+			},
+			MaxRows:        10,
+			MaxResultBytes: 280,
+			QueryTimeout:   5 * time.Second,
+		})
+
+		out, err := pgTool.Execute(context.Background(), tools.QueryPostgresInput{SQL: "SELECT bin FROM blobs"})
+		if err != nil {
+			t.Fatalf("Execute failed: %v", err)
+		}
+		if !out.Truncated || out.RowCount != 2 {
+			t.Fatalf("got RowCount=%d Truncated=%v, want 2/true", out.RowCount, out.Truncated)
+		}
+	})
+
+	t.Run("default 4 MiB cap truncates multi-megabyte column safely", func(t *testing.T) {
+		chunk := strings.Repeat("a", 2<<20) // 2 MiB per row
+		pgTool := tools.NewPostgresTool(tools.PostgresConfig{
+			DB: &mockSQLDB{
+				beginFn: func(_ context.Context, _ *sql.TxOptions) (tools.SQLReadOnlyTx, error) {
+					return &mockSQLTx{
+						queryFn: func(_ context.Context, _ string, _ ...any) (tools.SQLRows, error) {
+							return &mockSQLRows{
+								cols: []string{"payload"},
+								data: [][]any{
+									{chunk},
+									{chunk},
+									{chunk},
+								},
+							}, nil
+						},
+					}, nil
+				},
+			},
+			MaxRows:      10,
+			QueryTimeout: 5 * time.Second,
+		})
+
+		out, err := pgTool.Execute(context.Background(), tools.QueryPostgresInput{SQL: "SELECT payload FROM big"})
+		if err != nil {
+			t.Fatalf("Execute failed: %v", err)
+		}
+		if !out.Truncated || out.RowCount != 1 {
+			t.Fatalf("got RowCount=%d Truncated=%v, want 1/true (2nd 2MiB row + framing exceeds 4MiB cap)", out.RowCount, out.Truncated)
+		}
+	})
+}
+
+func TestOpenPostgresDBValidation(t *testing.T) {
+	t.Run("rejects empty DSN", func(t *testing.T) {
+		if _, err := tools.OpenPostgresDB("   "); err == nil {
+			t.Fatal("expected error for empty DSN")
+		}
+	})
+
+	t.Run("rejects simple_protocol in URL and key-value DSN formats", func(t *testing.T) {
+		for _, dsn := range []string{
+			"postgres://user:pass@127.0.0.1:5432/db?sslmode=disable&default_query_exec_mode=simple_protocol",
+			"host=127.0.0.1 port=5432 user=user password=pass dbname=db default_query_exec_mode=simple_protocol",
+		} {
+			db, err := tools.OpenPostgresDB(dsn)
+			if db != nil {
+				_ = db.Close()
+			}
+			if err == nil || !strings.Contains(err.Error(), "simple_protocol") {
+				t.Fatalf("OpenPostgresDB(%q) err = %v, want simple_protocol rejection", dsn, err)
+			}
+		}
+	})
+
+	t.Run("rejects disabling standard_conforming_strings via param or options", func(t *testing.T) {
+		for _, dsn := range []string{
+			"postgres://user:pass@127.0.0.1:5432/db?standard_conforming_strings=off",
+			"host=127.0.0.1 dbname=db standard_conforming_strings=false",
+			"postgres://user:pass@127.0.0.1:5432/db?options=-c%20standard_conforming_strings%3Doff",
+			"host=127.0.0.1 dbname=db options='-c standard_conforming_strings=off'",
+		} {
+			db, err := tools.OpenPostgresDB(dsn)
+			if db != nil {
+				_ = db.Close()
+			}
+			if err == nil || !strings.Contains(err.Error(), "standard_conforming_strings") {
+				t.Fatalf("OpenPostgresDB(%q) err = %v, want standard_conforming_strings rejection", dsn, err)
+			}
+		}
+	})
+
+	t.Run("sanitizes invalid DSN parse error without leaking credentials", func(t *testing.T) {
+		const secret = "ultra_secret_pg_password_987"
+		db, err := tools.OpenPostgresDB("postgres://admin:" + secret + "@127.0.0.1:notaport/db")
+		if db != nil {
+			_ = db.Close()
+		}
+		if err == nil {
+			t.Fatal("expected parse error for invalid port")
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("OpenPostgresDB error leaked password: %v", err)
+		}
+	})
+
+	t.Run("accepts valid extended-protocol DSN", func(t *testing.T) {
+		db, err := tools.OpenPostgresDB("postgres://mcp_readonly:pass@127.0.0.1:5432/demo_shop?sslmode=disable")
+		if err != nil {
+			t.Fatalf("OpenPostgresDB failed: %v", err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatalf("db.Close failed: %v", err)
 		}
 	})
 }

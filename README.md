@@ -9,13 +9,13 @@
 ## Highlights
 
 - **Dual Transport (Stdio + Streamable HTTP)**: Runs natively over `stdin`/`stdout` for local desktop/IDE clients or over the official SDK's Streamable HTTP transport (`/mcp`, stateless by default for horizontal scaling) with an unauthenticated `GET /healthz` probe.
-- **Constant-Time Bearer Authentication**: Protects `/mcp` using `crypto/subtle.ConstantTimeCompare` against strict `Authorization: Bearer <token>` headers, returns `401 Unauthorized` with `WWW-Authenticate: Bearer`, and logs an explicit warning when HTTP mode is started without a token.
+- **Constant-Time Bearer Authentication**: Protects `/mcp` using fixed-length SHA-256 `crypto/subtle.ConstantTimeCompare` against RFC 9110 case-insensitive `Bearer` schemes while rejecting duplicate `Authorization` headers, returns `401 Unauthorized` with `WWW-Authenticate: Bearer`, and logs an explicit warning when HTTP mode is started without a token.
 - **Production Middleware & Panic Safety**:
   - **Dual-Layer Panic Recovery**: Both the HTTP layer (`RecoveryMiddleware`, returning generic `500` JSON) and the MCP protocol layer (`AddReceivingMiddleware`, returning sanitized JSON-RPC `-32603` internal errors across Stdio and Streamable HTTP) catch handler panics and log stack traces via `slog` to `stderr` without leaking internals.
   - **Secret-Safe Request Logging**: Records `method`, `path`, `status`, `duration_ms`, and `remote_addr` as JSON to `stderr` while never logging `Authorization`, cookies, API keys, or query strings; preserves `http.Flusher` / `http.ResponseController` for SSE streaming.
-- **Multi-Layer Read-Only PostgreSQL (`query_postgres`)**: Opt-in tool backed by `pgx/v5/stdlib` combining lexical SQL validation, `sql.TxOptions{ReadOnly: true}` transactions, query timeouts, row caps, and least-privilege DB role isolation in Docker Compose.
+- **Multi-Layer Read-Only PostgreSQL (`query_postgres`)**: Opt-in tool backed by `pgx/v5/stdlib` combining DSN protocol hardening (blocking `simple_protocol` and disabled `standard_conforming_strings`), lexical SQL validation, `sql.TxOptions{ReadOnly: true}` transactions, query timeouts, row and result-byte caps (default 4 MiB), and least-privilege DB role isolation in Docker Compose.
 - **Anti-SSRF REST API Proxy (`call_rest_api`)**: Opt-in outbound HTTP(S) tool enforcing strict host allowlists, proxy-bypass prevention, custom `DialContext` private/link-local/loopback/CGNAT/NAT64 IP blocking, DNS-rebinding defense, redirect allowlist re-validation, response body caps, and single-retry backoff for transient `GET` failures.
-- **Graceful Shutdown & Container Hardening**: Safe HTTP timeouts (`ReadHeaderTimeout`, `IdleTimeout`, unbounded `WriteTimeout` for SSE), clean `SIGINT`/`SIGTERM` draining (HTTP server + PostgreSQL pool), and a minimal non-root Alpine multi-stage Dockerfile with `HEALTHCHECK`.
+- **Graceful Shutdown & Container Hardening**: Safe HTTP timeouts (`ReadHeaderTimeout`, `IdleTimeout`, unbounded `WriteTimeout` for SSE), clean `SIGINT`/`SIGTERM` draining (closing active stateful MCP SSE sessions via `RegisterOnShutdown`, HTTP server drain, PostgreSQL pool close, and `stop_grace_period: 15s`), and a minimal non-root Alpine multi-stage Dockerfile with `HEALTHCHECK`.
 
 ---
 
@@ -38,7 +38,7 @@ flowchart LR
             LOG["RequestLoggingMiddleware<br/>(JSON stderr, zero secrets)"]
             REC["RecoveryMiddleware<br/>(stack to stderr, generic 500)"]
             HEALTH["GET /healthz<br/>(unauthenticated probe)"]
-            AUTH["BearerAuthMiddleware<br/>(constant-time compare)"]
+            AUTH["BearerAuthMiddleware<br/>(RFC 9110 Bearer + SHA-256 compare)"]
             MCPH["StreamableHTTPHandler<br/>(POST/GET /mcp, stateless)"]
             LOG --> REC
             REC --> HEALTH
@@ -49,7 +49,7 @@ flowchart LR
 
         subgraph Tools["Registered Tools"]
             T1["health_check<br/>(always enabled)"]
-            T2["query_postgres<br/>(SQL guard + ReadOnly Tx + row/time cap)"]
+            T2["query_postgres<br/>(SQL guard + ReadOnly Tx + row/byte/time cap)"]
             T3["call_rest_api<br/>(Host allowlist + Anti-SSRF DialContext)"]
         end
 
@@ -104,7 +104,7 @@ sequenceDiagram
 
         alt query_postgres
             Tool->>Down: Validate SQL + BeginTx(ReadOnly)<br/>against PostgreSQL
-            Down-->>Tool: Rows within timeout & max_rows<br/>(early cancel + Rollback)
+            Down-->>Tool: Rows within timeout, max_rows &<br/>4 MiB cap (early query cancel + Rollback)
         else call_rest_api
             Tool->>Down: Allowlist + Anti-SSRF DialContext<br/>to allowlisted REST API
             Down-->>Tool: Response via redirect checks,<br/>LimitReader cap & 1 GET retry
@@ -219,6 +219,7 @@ Copy [`examples/mcp.http.json`](examples/mcp.http.json) into Cursor (`.cursor/mc
         "MCP_LOG_LEVEL": "info",
         "MCP_POSTGRES_DSN": "postgres://mcp_readonly:mcp_readonly_pass@127.0.0.1:5432/demo_shop?sslmode=disable",
         "MCP_PG_MAX_ROWS": "100",
+        "MCP_PG_MAX_RESULT_BYTES": "4194304",
         "MCP_PG_QUERY_TIMEOUT": "5s",
         "MCP_ALLOWED_HOSTS": "api.github.com,httpbin.org",
         "MCP_HTTP_TIMEOUT": "10s",
@@ -246,6 +247,7 @@ Configuration precedence is strictly deterministic: **CLI flags > Environment va
 | `MCP_LOG_LEVEL` | `--log-level` | `info` | Structured JSON log level on `stderr`: `debug`, `info`, `warn`, `error` |
 | `MCP_POSTGRES_DSN` | `--postgres-dsn` | *(empty)* | PostgreSQL connection string; enables `query_postgres` when non-empty |
 | `MCP_PG_MAX_ROWS` | `--pg-max-rows` | `100` | Maximum rows returned by `query_postgres` (`1`–`1000`) |
+| `MCP_PG_MAX_RESULT_BYTES` | `--pg-max-result-bytes` | `4194304` | Maximum serialized result bytes returned by `query_postgres` (`1`–`16777216`, default 4 MiB) |
 | `MCP_PG_QUERY_TIMEOUT` | `--pg-query-timeout` | `5s` | Execution timeout for `query_postgres` queries |
 | `MCP_ALLOWED_HOSTS` | `--allowed-hosts` | *(empty)* | Comma-separated bare hosts or `host:port` allowlist (e.g., `api.github.com,httpbin.org`); enables `call_rest_api` when non-empty |
 | `MCP_HTTP_TIMEOUT` | `--http-timeout` | `10s` | Total request timeout for `call_rest_api` |
@@ -323,10 +325,10 @@ flowchart TB
     subgraph PG["query_postgres — 4-Layer Read-Only Guard"]
         direction TB
         PG_IN(["SQL Input"])
-        PG1["SQL Length & NUL Check<br/>Max 64 KiB, reject NUL bytes"]
+        PG1["DSN & SQL Pre-Check<br/>Block simple_protocol, max 64 KiB & NUL"]
         PG2["Layer 1: Lexical SQL Validator<br/>Strip comments & dollar-quoted strings<br/>Block multi-statements, write keywords,<br/>dangerous functions & row locks"]
         PG3["Layer 2: Read-Only Transaction<br/>sql.TxOptions{ReadOnly: true}<br/>Always defer tx.Rollback()"]
-        PG4["Layer 3: Timeout & Row Cap<br/>context.WithTimeout & max_rows cap<br/>Early ctx cancel on truncation"]
+        PG4["Layer 3: Timeout, Row & Byte Caps<br/>context.WithTimeout, max_rows & 4 MiB cap<br/>Early query cancel on truncation"]
         PG5[("Layer 4: mcp_readonly DB Role<br/>Least-privilege SELECT-only grants")]
         PG_ERR["Reject Query<br/>Error + stderr warn log"]
 
@@ -363,18 +365,18 @@ flowchart TB
 
 1. **Authentication & Transport Hygiene**
    - HTTP mode binds exclusively to loopback (`127.0.0.1:8080`) by default to prevent accidental LAN or public exposure; container and public deployments should explicitly set `MCP_ADDR=:8080` and configure `MCP_AUTH_TOKEN`.
-   - `/mcp` Bearer validation compares SHA-256 digests with `crypto/subtle.ConstantTimeCompare` (eliminating both value and length timing side channels) and rejects duplicate `Authorization` headers.
+   - `/mcp` Bearer validation matches the RFC 9110 case-insensitive `Bearer` scheme, compares SHA-256 digests with `crypto/subtle.ConstantTimeCompare` (eliminating both value and length timing side channels), and rejects duplicate `Authorization` headers.
    - `GET /healthz` stays unauthenticated for Kubernetes/Docker probes while exposing only non-sensitive liveness metadata.
-   - `ReadHeaderTimeout` (10s) and `IdleTimeout` (120s) mitigate slowloris/idle-socket exhaustion while keeping `WriteTimeout` unset so long-lived SSE streams are not terminated prematurely.
+   - `ReadHeaderTimeout` (10s) and `IdleTimeout` (120s) mitigate slowloris/idle-socket exhaustion while keeping `WriteTimeout` unset so long-lived SSE streams are not terminated prematurely; `RegisterOnShutdown` closes active MCP sessions so stateful SSE streams exit cleanly during graceful shutdown.
 2. **Panic Safety & Secret-Free Observability**
    - All logs are JSON-formatted via `log/slog` and written exclusively to `stderr` so Stdio JSON-RPC frames on `stdout` are never corrupted.
    - `RequestLoggingMiddleware` never logs request headers (`Authorization`, `Cookie`, `X-API-Key`), query parameters, or bodies.
    - HTTP `RecoveryMiddleware` logs full stack traces only to `stderr` and returns a generic `{"error":"internal server error"}` HTTP 500 payload to clients.
    - MCP receiving middleware (`AddReceivingMiddleware`) wraps every MCP request and tool handler in both Stdio and Streamable HTTP modes, logging panics with `method` and stack trace to `stderr` and returning a sanitized JSON-RPC `-32603` internal error without crashing the process or leaking stack traces.
 3. **PostgreSQL Read-Only Defense-in-Depth (`query_postgres`)**
-   - **Layer 1 — Lexical SQL Validator**: Strips `--` line comments and nested `/* ... */` block comments while respecting `'...'`, `E'...'`, `$$...$$` / `$tag$...$tag$` dollar-quoted literals (aligned with PostgreSQL's lexer), and `"..."` identifiers; rejects NUL bytes, Unicode-escaped identifiers (`U&"..."`), multi-statement semicolon chaining, row-locking clauses (`FOR SHARE`/`FOR KEY SHARE`), and dangerous server/admin/dynamic-SQL functions (`pg_read_file`, `lo_*`, `dblink*`, `pg_terminate_backend`, `query_to_xml*`, `set_config`, advisory locks); allows only `SELECT`, `WITH ... SELECT`, or `EXPLAIN SELECT/WITH`; blocks write/DDL/DCL keywords (`INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `CREATE`, `TRUNCATE`, `GRANT`, `REVOKE`, `COPY`, `CALL`, `DO`, `MERGE`, `INTO`) anywhere in the statement, including writable CTEs.
-   - **Layer 2 — Read-Only Transaction**: Executes every query inside `sql.TxOptions{ReadOnly: true}` and rolls back on completion.
-   - **Layer 3 — Resource Caps**: Enforces `context.WithTimeout` (`MCP_PG_QUERY_TIMEOUT`), SQL length cap (`64 KiB`), and scanned row cap (`MCP_PG_MAX_ROWS`).
+   - **Layer 1 — DSN Protocol & Lexical SQL Validator**: Rejects `default_query_exec_mode=simple_protocol` and disabled `standard_conforming_strings` in the DSN (keeping PostgreSQL's extended protocol single-statement enforcement intact); strips `--` line comments and nested `/* ... */` block comments while respecting `'...'`, `E'...'`, `$$...$$` / `$tag$...$tag$` dollar-quoted literals (aligned with PostgreSQL's lexer), and `"..."` identifiers; rejects NUL bytes, Unicode-escaped identifiers (`U&"..."`), multi-statement semicolon chaining, row-locking clauses (`FOR SHARE`/`FOR KEY SHARE`), and dangerous server/admin/dynamic-SQL functions (`pg_read_file`, `lo_*`, `dblink*`, `pg_terminate_backend`, `query_to_xml*`, `set_config`, advisory locks); allows only `SELECT`, `WITH ... SELECT`, or `EXPLAIN SELECT/WITH`; blocks write/DDL/DCL keywords (`INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `CREATE`, `TRUNCATE`, `GRANT`, `REVOKE`, `COPY`, `CALL`, `DO`, `MERGE`, `INTO`) anywhere in the statement, including writable CTEs.
+   - **Layer 2 — Read-Only Transaction**: Executes every query inside `sql.TxOptions{ReadOnly: true}` and rolls back on completion using a separate transaction context so early query cancellation on truncation never aborts `tx.Rollback()`.
+   - **Layer 3 — Resource Caps**: Enforces `context.WithTimeout` (`MCP_PG_QUERY_TIMEOUT`), SQL length cap (`64 KiB`), scanned row cap (`MCP_PG_MAX_ROWS`), and total serialized result byte cap (`MCP_PG_MAX_RESULT_BYTES`, default 4 MiB, up to 16 MiB) to prevent single-column OOM.
    - **Layer 4 — Database Role Isolation**: The included `examples/init.sql` provisions a dedicated `mcp_readonly` role with `SELECT`-only privileges.
 4. **Anti-SSRF Protection (`call_rest_api`)**
    - Accepts only `http` and `https` schemes without URL userinfo and strictly enforces `MCP_ALLOWED_HOSTS` (and forbids `Host`, `Content-Length`, `Transfer-Encoding`, and malformed header overrides).
@@ -384,7 +386,7 @@ flowchart TB
    - Caps response reads via `io.LimitReader` (`MCP_HTTP_MAX_BODY_BYTES`, up to 10 MiB) to prevent OOM and retries `GET` requests at most once on transient network errors or `502`/`503`/`504`.
 5. **Hardened Container Runtime**
    - Multi-stage `Dockerfile` builds a static `CGO_ENABLED=0` binary (`-trimpath -ldflags="-s -w"`) and runs it on `alpine:3.21` under a dedicated non-root user (`10001:10001`).
-   - `docker-compose.yml` further applies `read_only: true`, `cap_drop: [ALL]`, and `no-new-privileges:true`, binding the demo port to `127.0.0.1`.
+   - `docker-compose.yml` further applies `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, and `stop_grace_period: 15s`, binding the demo port to `127.0.0.1`.
 
 ---
 
@@ -440,6 +442,7 @@ All unit and end-to-end tests run completely offline without requiring a live Po
 │   │   ├── postgres.go              # Multi-layer read-only PostgreSQL query tool
 │   │   ├── postgres_test.go         # SQL guard, ReadOnly tx, truncation & timeout tests
 │   │   ├── rest.go                  # Allowlisted anti-SSRF REST API proxy tool
+│   │   ├── rest_internal_test.go    # Internal redirect-downgrade & URL-redaction tests
 │   │   └── rest_test.go             # Allowlist, SSRF, redirect, cap, retry & timeout tests
 │   └── transport/
 │       ├── auth.go                  # Constant-time Bearer token middleware

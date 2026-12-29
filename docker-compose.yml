@@ -35,10 +35,12 @@ services:
       MCP_LOG_LEVEL: ${MCP_LOG_LEVEL:-info}
       MCP_POSTGRES_DSN: ${MCP_POSTGRES_DSN:-postgres://mcp_readonly:mcp_readonly_pass@postgres:5432/demo_shop?sslmode=disable}
       MCP_PG_MAX_ROWS: ${MCP_PG_MAX_ROWS:-100}
+      MCP_PG_MAX_RESULT_BYTES: ${MCP_PG_MAX_RESULT_BYTES:-4194304}
       MCP_PG_QUERY_TIMEOUT: ${MCP_PG_QUERY_TIMEOUT:-5s}
       MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-api.github.com,httpbin.org}
       MCP_HTTP_TIMEOUT: ${MCP_HTTP_TIMEOUT:-10s}
       MCP_HTTP_MAX_BODY_BYTES: ${MCP_HTTP_MAX_BODY_BYTES:-1048576}
+    stop_grace_period: 15s
     read_only: true
     cap_drop:
       - ALL

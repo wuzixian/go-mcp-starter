@@ -26,6 +26,8 @@ const (
 	DefaultLogLevel         = "info"
 	DefaultPGMaxRows        = 100
 	MaxPGMaxRows            = 1000
+	DefaultPGMaxResultBytes = int64(4 << 20)  // 4 MiB (4194304 bytes)
+	MaxPGMaxResultBytes     = int64(16 << 20) // 16 MiB (16777216 bytes)
 	DefaultPGQueryTimeout   = 5 * time.Second
 	DefaultHTTPTimeout      = 10 * time.Second
 	DefaultHTTPMaxBodyBytes = int64(1 << 20)  // 1 MiB (1048576 bytes)
@@ -38,6 +40,7 @@ const (
 	EnvLogLevel         = "MCP_LOG_LEVEL"
 	EnvPostgresDSN      = "MCP_POSTGRES_DSN"
 	EnvPGMaxRows        = "MCP_PG_MAX_ROWS"
+	EnvPGMaxResultBytes = "MCP_PG_MAX_RESULT_BYTES"
 	EnvPGQueryTimeout   = "MCP_PG_QUERY_TIMEOUT"
 	EnvAllowedHosts     = "MCP_ALLOWED_HOSTS"
 	EnvHTTPTimeout      = "MCP_HTTP_TIMEOUT"
@@ -52,9 +55,10 @@ type Config struct {
 	Stateless bool
 	LogLevel  string
 
-	PostgresDSN    string
-	PGMaxRows      int
-	PGQueryTimeout time.Duration
+	PostgresDSN      string
+	PGMaxRows        int
+	PGMaxResultBytes int64
+	PGQueryTimeout   time.Duration
 
 	AllowedHosts     []string
 	HTTPTimeout      time.Duration
@@ -93,6 +97,7 @@ func (c Config) LogValue() slog.Value {
 		slog.String("log_level", c.LogLevel),
 		slog.String("postgres_dsn", redact(c.PostgresDSN)),
 		slog.Int("pg_max_rows", c.PGMaxRows),
+		slog.Int64("pg_max_result_bytes", c.PGMaxResultBytes),
 		slog.Duration("pg_query_timeout", c.PGQueryTimeout),
 		slog.Int("allowed_hosts_count", len(c.AllowedHosts)),
 		slog.Duration("http_timeout", c.HTTPTimeout),
@@ -122,6 +127,7 @@ func Load(args []string, getenv func(string) string, output io.Writer) (Config, 
 		Stateless:        DefaultStateless,
 		LogLevel:         DefaultLogLevel,
 		PGMaxRows:        DefaultPGMaxRows,
+		PGMaxResultBytes: DefaultPGMaxResultBytes,
 		PGQueryTimeout:   DefaultPGQueryTimeout,
 		HTTPTimeout:      DefaultHTTPTimeout,
 		HTTPMaxBodyBytes: DefaultHTTPMaxBodyBytes,
@@ -147,6 +153,8 @@ func Load(args []string, getenv func(string) string, output io.Writer) (Config, 
 		fmt.Sprintf("Optional PostgreSQL DSN; enables query_postgres tool when set (env: %s)", EnvPostgresDSN))
 	fs.IntVar(&cfg.PGMaxRows, "pg-max-rows", DefaultPGMaxRows,
 		fmt.Sprintf("Maximum rows returned by query_postgres, 1..%d (env: %s)", MaxPGMaxRows, EnvPGMaxRows))
+	fs.Int64Var(&cfg.PGMaxResultBytes, "pg-max-result-bytes", DefaultPGMaxResultBytes,
+		fmt.Sprintf("Maximum serialized result bytes returned by query_postgres, 1..%d (env: %s)", MaxPGMaxResultBytes, EnvPGMaxResultBytes))
 	fs.DurationVar(&cfg.PGQueryTimeout, "pg-query-timeout", DefaultPGQueryTimeout,
 		fmt.Sprintf("Query execution timeout for query_postgres (env: %s)", EnvPGQueryTimeout))
 
@@ -211,6 +219,15 @@ func Load(args []string, getenv func(string) string, output io.Writer) (Config, 
 				return Config{}, fmt.Errorf("invalid %s value %q: %w", EnvPGMaxRows, v, err)
 			}
 			cfg.PGMaxRows = parsed
+		}
+	}
+	if !setFlags["pg-max-result-bytes"] {
+		if v := strings.TrimSpace(getenv(EnvPGMaxResultBytes)); v != "" {
+			parsed, err := strconv.ParseInt(v, 10, 64)
+			if err != nil {
+				return Config{}, fmt.Errorf("invalid %s value %q: %w", EnvPGMaxResultBytes, v, err)
+			}
+			cfg.PGMaxResultBytes = parsed
 		}
 	}
 	if !setFlags["pg-query-timeout"] {
@@ -286,6 +303,9 @@ func (c *Config) normalizeAndValidate() error {
 	c.PostgresDSN = strings.TrimSpace(c.PostgresDSN)
 	if c.PGMaxRows < 1 || c.PGMaxRows > MaxPGMaxRows {
 		return fmt.Errorf("invalid pg-max-rows %d: must be between 1 and %d", c.PGMaxRows, MaxPGMaxRows)
+	}
+	if c.PGMaxResultBytes <= 0 || c.PGMaxResultBytes > MaxPGMaxResultBytes {
+		return fmt.Errorf("invalid pg-max-result-bytes %d: must be between 1 and %d", c.PGMaxResultBytes, MaxPGMaxResultBytes)
 	}
 	if c.PGQueryTimeout <= 0 {
 		return fmt.Errorf("invalid pg-query-timeout %v: must be positive", c.PGQueryTimeout)

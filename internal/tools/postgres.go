@@ -11,7 +11,9 @@ import (
 	"time"
 	"unicode/utf8"
 
-	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -19,10 +21,12 @@ const (
 	// QueryPostgresToolName is the MCP tool name for read-only PostgreSQL queries.
 	QueryPostgresToolName = "query_postgres"
 
-	DefaultPGMaxRows      = 100
-	MaxPGMaxRows          = 1000
-	DefaultPGQueryTimeout = 5 * time.Second
-	MaxSQLBytes           = 64 * 1024
+	DefaultPGMaxRows        = 100
+	MaxPGMaxRows            = 1000
+	DefaultPGMaxResultBytes = int64(4 << 20)  // 4 MiB (4194304 bytes)
+	MaxPGMaxResultBytes     = int64(16 << 20) // 16 MiB (16777216 bytes)
+	DefaultPGQueryTimeout   = 5 * time.Second
+	MaxSQLBytes             = 64 * 1024
 )
 
 // SQLTxBeginner abstracts *sql.DB so query_postgres can be tested without a live PostgreSQL instance.
@@ -77,16 +81,30 @@ func (t *sqlTxAdapter) Rollback() error {
 	return t.tx.Rollback()
 }
 
-// OpenPostgresDB initializes a PostgreSQL *sql.DB connection pool backed by pgx/v5/stdlib.
+// OpenPostgresDB parses dsn, blocks protocol modes that could introduce SQL
+// lexer differentials (such as simple_protocol or non-standard string escaping),
+// and initializes a *sql.DB connection pool backed by pgx/v5/stdlib.
 // Callers are responsible for calling Close on graceful shutdown.
 func OpenPostgresDB(dsn string) (*sql.DB, error) {
-	if strings.TrimSpace(dsn) == "" {
+	trimmed := strings.TrimSpace(dsn)
+	if trimmed == "" {
 		return nil, errors.New("postgres DSN must not be empty")
 	}
-	db, err := sql.Open("pgx", dsn)
+
+	connConfig, err := pgx.ParseConfig(trimmed)
 	if err != nil {
-		return nil, fmt.Errorf("open postgres connection pool: %w", err)
+		return nil, sanitizePGParseConfigError(err)
 	}
+	// Extended query protocol enforces single-statement execution on the server
+	// side as defense-in-depth against lexer differentials.
+	if connConfig.DefaultQueryExecMode == pgx.QueryExecModeSimpleProtocol {
+		return nil, errors.New("postgres DSN must not use default_query_exec_mode=simple_protocol")
+	}
+	if err := validatePGRuntimeParams(connConfig.RuntimeParams); err != nil {
+		return nil, err
+	}
+
+	db := stdlib.OpenDB(*connConfig)
 	db.SetMaxOpenConns(10)
 	db.SetMaxIdleConns(5)
 	db.SetConnMaxLifetime(30 * time.Minute)
@@ -94,12 +112,45 @@ func OpenPostgresDB(dsn string) (*sql.DB, error) {
 	return db, nil
 }
 
+func sanitizePGParseConfigError(err error) error {
+	var pce *pgconn.ParseConfigError
+	if errors.As(err, &pce) {
+		if inner := pce.Unwrap(); inner != nil {
+			return fmt.Errorf("invalid postgres DSN: %w", inner)
+		}
+		return errors.New("invalid postgres DSN")
+	}
+	return fmt.Errorf("invalid postgres DSN: %w", err)
+}
+
+func validatePGRuntimeParams(params map[string]string) error {
+	for k, v := range params {
+		if strings.EqualFold(k, "standard_conforming_strings") && !isPostgresTruthy(v) {
+			return errors.New("postgres DSN must not disable standard_conforming_strings")
+		}
+		if strings.EqualFold(k, "options") && strings.Contains(strings.ToLower(v), "standard_conforming_strings") {
+			return errors.New("postgres DSN options must not override standard_conforming_strings")
+		}
+	}
+	return nil
+}
+
+func isPostgresTruthy(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "on", "true", "1", "yes", "y", "t":
+		return true
+	default:
+		return false
+	}
+}
+
 // PostgresConfig configures the query_postgres MCP tool.
 type PostgresConfig struct {
-	DB           SQLTxBeginner
-	MaxRows      int
-	QueryTimeout time.Duration
-	Logger       *slog.Logger
+	DB             SQLTxBeginner
+	MaxRows        int
+	MaxResultBytes int64
+	QueryTimeout   time.Duration
+	Logger         *slog.Logger
 }
 
 // QueryPostgresInput defines the input arguments for query_postgres.
@@ -113,7 +164,7 @@ type QueryPostgresOutput struct {
 	Columns    []string         `json:"columns" jsonschema:"Ordered list of result column names"`
 	Rows       []map[string]any `json:"rows" jsonschema:"Result rows keyed by column name"`
 	RowCount   int              `json:"row_count" jsonschema:"Number of rows returned"`
-	Truncated  bool             `json:"truncated" jsonschema:"True when more rows existed beyond the active row limit"`
+	Truncated  bool             `json:"truncated" jsonschema:"True when results were truncated by the active row limit or result byte limit"`
 	DurationMS int64            `json:"duration_ms" jsonschema:"Query execution duration in milliseconds"`
 }
 
@@ -130,6 +181,12 @@ func NewPostgresTool(cfg PostgresConfig) *PostgresTool {
 	if cfg.MaxRows > MaxPGMaxRows {
 		cfg.MaxRows = MaxPGMaxRows
 	}
+	if cfg.MaxResultBytes <= 0 {
+		cfg.MaxResultBytes = DefaultPGMaxResultBytes
+	}
+	if cfg.MaxResultBytes > MaxPGMaxResultBytes {
+		cfg.MaxResultBytes = MaxPGMaxResultBytes
+	}
 	if cfg.QueryTimeout <= 0 {
 		cfg.QueryTimeout = DefaultPGQueryTimeout
 	}
@@ -137,6 +194,11 @@ func NewPostgresTool(cfg PostgresConfig) *PostgresTool {
 		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
 	return &PostgresTool{cfg: cfg}
+}
+
+// Config returns the normalized effective configuration for this tool.
+func (p *PostgresTool) Config() PostgresConfig {
+	return p.cfg
 }
 
 // RegisterPostgresTool registers query_postgres on the provided MCP server.
@@ -151,7 +213,7 @@ func RegisterPostgresTool(mcpServer *mcp.Server, cfg PostgresConfig) *PostgresTo
 			Name:  QueryPostgresToolName,
 			Title: "Query PostgreSQL",
 			Description: "Executes a read-only PostgreSQL query (SELECT, WITH ... SELECT, or EXPLAIN) inside a read-only " +
-				"transaction with strict multi-statement/write-keyword blocking, timeout, and row-limit enforcement.",
+				"transaction with strict multi-statement/write-keyword blocking, timeout, row-limit, and result-size enforcement.",
 			Annotations: &mcp.ToolAnnotations{
 				Title:           "Query PostgreSQL",
 				ReadOnlyHint:    true,
@@ -204,18 +266,23 @@ func (p *PostgresTool) Execute(ctx context.Context, input QueryPostgresInput) (Q
 		limit = input.MaxRows
 	}
 
-	queryCtx, cancel := context.WithTimeout(ctx, p.cfg.QueryTimeout)
-	defer cancel()
+	// Keep txCtx separate from queryCtx so canceling queryCtx on truncation
+	// aborts remaining row streaming in pgx without canceling tx.Rollback().
+	txCtx, txCancel := context.WithTimeout(ctx, p.cfg.QueryTimeout)
+	defer txCancel()
 
 	start := time.Now()
 
-	tx, err := p.cfg.DB.BeginTx(queryCtx, &sql.TxOptions{ReadOnly: true})
+	tx, err := p.cfg.DB.BeginTx(txCtx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return QueryPostgresOutput{}, fmt.Errorf("begin read-only transaction: %w", err)
 	}
 	defer func() {
 		_ = tx.Rollback()
 	}()
+
+	queryCtx, queryCancel := context.WithCancel(txCtx)
+	defer queryCancel()
 
 	rows, err := tx.QueryContext(queryCtx, strings.TrimSpace(input.SQL))
 	if err != nil {
@@ -232,12 +299,14 @@ func (p *PostgresTool) Execute(ctx context.Context, input QueryPostgresInput) (Q
 
 	rawCols, err := rows.Columns()
 	if err != nil {
+		queryCancel()
 		return QueryPostgresOutput{}, fmt.Errorf("read result columns: %w", err)
 	}
 	cols := deduplicateColumns(rawCols)
 
 	resultRows := make([]map[string]any, 0)
 	truncated := false
+	var totalBytes int64
 
 	for rows.Next() {
 		if len(resultRows) >= limit {
@@ -251,17 +320,40 @@ func (p *PostgresTool) Execute(ctx context.Context, input QueryPostgresInput) (Q
 			scanDest[i] = &values[i]
 		}
 		if err := rows.Scan(scanDest...); err != nil {
+			queryCancel()
 			return QueryPostgresOutput{}, fmt.Errorf("scan row: %w", err)
 		}
 
-		rowMap := make(map[string]any, len(cols))
-		for i, col := range cols {
-			rowMap[col] = normalizeSQLValue(values[i])
+		remaining := p.cfg.MaxResultBytes - totalBytes
+		if estimateRawSQLRowMinBytes(cols, values) > remaining {
+			truncated = true
+			break
 		}
+
+		rowMap := make(map[string]any, len(cols))
+		var rowBytes int64 = 3 // JSON object braces and comma separator
+		exceeded := false
+		for i, col := range cols {
+			normalized := normalizeSQLValue(values[i])
+			entryBytes := int64(len(col)) + 4 + estimateNormalizedSQLValueBytes(normalized)
+			if entryBytes > remaining-rowBytes {
+				exceeded = true
+				break
+			}
+			rowBytes += entryBytes
+			rowMap[col] = normalized
+		}
+		if exceeded {
+			truncated = true
+			break
+		}
+
+		totalBytes += rowBytes
 		resultRows = append(resultRows, rowMap)
 	}
 
 	if err := rows.Err(); err != nil {
+		queryCancel()
 		return QueryPostgresOutput{}, fmt.Errorf("iterate result rows: %w", err)
 	}
 	if err := queryCtx.Err(); err != nil {
@@ -269,9 +361,9 @@ func (p *PostgresTool) Execute(ctx context.Context, input QueryPostgresInput) (Q
 	}
 
 	if truncated {
-		// Cancel queryCtx before deferred rows.Close() executes (LIFO order) so
-		// pgx aborts the remaining server-side result set instead of draining it.
-		cancel()
+		// Cancel queryCtx before deferred rows.Close() runs (LIFO) so pgx aborts
+		// remaining rows while txCtx stays live for deferred tx.Rollback().
+		queryCancel()
 	}
 
 	out := QueryPostgresOutput{
@@ -285,11 +377,50 @@ func (p *PostgresTool) Execute(ctx context.Context, input QueryPostgresInput) (Q
 	p.cfg.Logger.DebugContext(ctx, "executed query_postgres",
 		slog.String("tool", QueryPostgresToolName),
 		slog.Int("row_count", out.RowCount),
+		slog.Int64("result_bytes", totalBytes),
 		slog.Bool("truncated", out.Truncated),
 		slog.Int64("duration_ms", out.DurationMS),
 	)
 
 	return out, nil
+}
+
+// estimateRawSQLRowMinBytes computes a fast lower bound before copying large
+// byte slices or strings during normalization.
+func estimateRawSQLRowMinBytes(cols []string, values []any) int64 {
+	var total int64 = 3
+	for i, col := range cols {
+		total += int64(len(col)) + 4
+		switch v := values[i].(type) {
+		case []byte:
+			total += int64(len(v)) + 2
+		case string:
+			total += int64(len(v)) + 2
+		case nil:
+			total += 4
+		default:
+			total += 1
+		}
+	}
+	return total
+}
+
+func estimateNormalizedSQLValueBytes(v any) int64 {
+	switch val := v.(type) {
+	case nil:
+		return 4
+	case string:
+		return int64(len(val)) + 2
+	case []byte:
+		// Non-UTF8 byte slices are base64-encoded by encoding/json.
+		return int64(((len(val)+2)/3)*4) + 2
+	case bool:
+		return 5
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
+		return 24
+	default:
+		return int64(len(fmt.Sprint(val))) + 2
+	}
 }
 
 func normalizeSQLValue(v any) any {

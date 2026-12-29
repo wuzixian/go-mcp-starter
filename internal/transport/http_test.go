@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/wuzixian/go-mcp-starter/internal/server"
@@ -428,5 +430,178 @@ func TestServeHTTPOnListenerNilListenerReturnsError(t *testing.T) {
 	err := transport.ServeHTTPOnListener(context.Background(), nil, srv.MCPServer(), transport.HTTPOptions{})
 	if err == nil || !strings.Contains(err.Error(), "listener must not be nil") {
 		t.Fatalf("expected nil listener error, got: %v", err)
+	}
+}
+
+func TestServeHTTPOnListenerStatefulSSEShutdown(t *testing.T) {
+	srv := server.New(server.Config{
+		Name:    "go-mcp-starter",
+		Version: "0.2.0",
+	})
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen failed: %v", err)
+	}
+	endpoint := "http://" + ln.Addr().String() + transport.MCPPath
+
+	srvCtx, srvCancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- transport.ServeHTTPOnListener(srvCtx, ln, srv.MCPServer(), transport.HTTPOptions{
+			ServiceName:     "go-mcp-starter",
+			Version:         "0.2.0",
+			Stateless:       false,
+			ShutdownTimeout: 5 * time.Second,
+		})
+	}()
+
+	// Establish a stateful MCP session and open a hanging standalone GET SSE stream.
+	initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"sse-test","version":"0.1.0"}}}`
+	initReq, err := http.NewRequest(http.MethodPost, endpoint, strings.NewReader(initBody))
+	if err != nil {
+		srvCancel()
+		t.Fatalf("NewRequest initialize: %v", err)
+	}
+	initReq.Header.Set("Content-Type", "application/json")
+	initReq.Header.Set("Accept", "application/json, text/event-stream")
+
+	httpClient := &http.Client{Timeout: 10 * time.Second}
+	initResp, err := httpClient.Do(initReq)
+	if err != nil {
+		srvCancel()
+		t.Fatalf("POST initialize failed: %v", err)
+	}
+	sessionID := initResp.Header.Get("Mcp-Session-Id")
+	_ = initResp.Body.Close()
+	if initResp.StatusCode != http.StatusOK || sessionID == "" {
+		srvCancel()
+		t.Fatalf("initialize status=%d sessionID=%q, want 200 with Mcp-Session-Id", initResp.StatusCode, sessionID)
+	}
+
+	sseReq, err := http.NewRequest(http.MethodGet, endpoint, nil)
+	if err != nil {
+		srvCancel()
+		t.Fatalf("NewRequest SSE GET: %v", err)
+	}
+	sseReq.Header.Set("Accept", "text/event-stream")
+	sseReq.Header.Set("Mcp-Session-Id", sessionID)
+	sseReq.Header.Set("MCP-Protocol-Version", "2025-11-25")
+
+	sseClient := &http.Client{}
+	sseResp, err := sseClient.Do(sseReq)
+	if err != nil {
+		srvCancel()
+		t.Fatalf("GET SSE stream failed: %v", err)
+	}
+	defer func() { _ = sseResp.Body.Close() }()
+	if sseResp.StatusCode != http.StatusOK {
+		srvCancel()
+		t.Fatalf("GET SSE status = %d, want 200", sseResp.StatusCode)
+	}
+
+	// Cancel server context while the stateful SSE GET stream is still open.
+	// RegisterOnShutdown must close active MCP sessions so Shutdown completes cleanly
+	// well before the 5s ShutdownTimeout and returns nil (exit code 0).
+	start := time.Now()
+	srvCancel()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("ServeHTTPOnListener returned error on stateful SSE shutdown: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("stateful SSE shutdown took %v, expected prompt termination before 5s ShutdownTimeout", elapsed)
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatal("ServeHTTPOnListener did not shut down in time")
+	}
+}
+
+func TestStreamableHTTPPanicRecoveryInMCPTool(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{
+		Level: slog.LevelError,
+	}))
+
+	srv := server.New(server.Config{
+		Name:    "go-mcp-starter",
+		Version: "0.2.0",
+		Logger:  logger,
+	})
+
+	type panicInput struct{}
+	type panicOutput struct{}
+	mcp.AddTool(
+		srv.MCPServer(),
+		&mcp.Tool{
+			Name:        "http_panic_tool",
+			Description: "Panics during Streamable HTTP tool invocation.",
+		},
+		func(_ context.Context, _ *mcp.CallToolRequest, _ panicInput) (*mcp.CallToolResult, panicOutput, error) {
+			panic("http tool secret panic: db-cred-xyz")
+		},
+	)
+
+	handler := transport.NewHTTPHandler(srv.MCPServer(), transport.HTTPOptions{
+		AuthToken: "http-panic-token",
+		Stateless: true,
+		Logger:    logger,
+	})
+	ts := httptest.NewServer(handler)
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "http-panic-client", Version: "0.1.0"}, nil)
+	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint:   ts.URL + transport.MCPPath,
+		HTTPClient: newTestHTTPClient(ts.Client(), "http-panic-token"),
+	}, nil)
+	if err != nil {
+		t.Fatalf("client.Connect failed: %v", err)
+	}
+	defer func() { _ = session.Close() }()
+
+	_, err = session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "http_panic_tool",
+		Arguments: map[string]any{},
+	})
+	if err == nil {
+		t.Fatal("expected JSON-RPC internal error from panicking HTTP tool, got nil")
+	}
+
+	var rpcErr *jsonrpc.Error
+	if !errors.As(err, &rpcErr) {
+		t.Fatalf("expected *jsonrpc.Error, got %T: %v", err, err)
+	}
+	if rpcErr.Code != jsonrpc.CodeInternalError {
+		t.Fatalf("JSON-RPC code = %d, want %d", rpcErr.Code, jsonrpc.CodeInternalError)
+	}
+	for _, leaked := range []string{"db-cred-xyz", "http tool secret panic", "goroutine"} {
+		if strings.Contains(err.Error(), leaked) {
+			t.Fatalf("Streamable HTTP error leaked %q: %v", leaked, err)
+		}
+	}
+
+	logOut := logBuf.String()
+	for _, want := range []string{`"level":"ERROR"`, `"method":"tools/call"`, `"stack"`, "http tool secret panic"} {
+		if !strings.Contains(logOut, want) {
+			t.Fatalf("expected stderr panic log to contain %q, got:\n%s", want, logOut)
+		}
+	}
+	if strings.Contains(logOut, "http-panic-token") {
+		t.Fatalf("stderr panic log leaked Bearer token:\n%s", logOut)
+	}
+
+	// Verify server remains healthy after recovering from HTTP tool panic.
+	res, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      server.HealthCheckToolName,
+		Arguments: map[string]any{"echo": "recovered-http"},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("subsequent health_check failed after HTTP panic: res=%#v err=%v", res, err)
 	}
 }
